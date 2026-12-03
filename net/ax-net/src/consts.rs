@@ -18,6 +18,18 @@ pub const STANDARD_MTU: usize = 1500;
 pub const TCP_RX_BUF_LEN: usize = 256 * 1024;
 pub const TCP_TX_BUF_LEN: usize = 256 * 1024;
 pub const UDP_RX_BUF_LEN: usize = 64 * 1024;
+/// Default effective per-socket UDP receive buffer budget before `SO_RCVBUF`
+/// is explicitly configured (matches the legacy 64 KiB readback).
+pub const UDP_RX_BUF_DEFAULT: usize = UDP_RX_BUF_LEN;
+/// Minimum effective UDP `SO_RCVBUF` budget, matching Linux `SOCK_MIN_RCVBUF`.
+pub const UDP_RX_BUF_MIN: usize = 2304;
+/// Maximum requested UDP `SO_RCVBUF` value before Linux-style 2x doubling
+/// (matches Linux `net.core.rmem_max` = 4 MiB, capping effective budget at 8 MiB).
+/// Dynamic queues allocate on demand, so idle sockets consume 0 bytes of payload.
+pub const UDP_RX_BUF_MAX_REQ: usize = 4 * 1024 * 1024;
+/// Fixed per-datagram accounting overhead charged against each UDP socket's
+/// receive budget (`QueuedPacket` + amortized `VecDeque` slot + allocator overhead).
+pub const UDP_RX_PACKET_OVERHEAD: usize = 512;
 pub const UDP_TX_BUF_LEN: usize = 64 * 1024;
 pub const RAW_RX_BUF_LEN: usize = 64 * 1024;
 pub const RAW_TX_BUF_LEN: usize = 64 * 1024;

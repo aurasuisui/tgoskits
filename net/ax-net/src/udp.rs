@@ -48,7 +48,10 @@ use crate::{
     SOCKET_SET, SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketDeferPollWake, SocketOps,
     addr::allocate_ephemeral_port,
     config::{DeviceBinding, InterfaceId},
-    consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
+    consts::{
+        UDP_RX_BUF_DEFAULT, UDP_RX_BUF_MAX_REQ, UDP_RX_BUF_MIN, UDP_RX_PACKET_OVERHEAD,
+        UDP_TX_BUF_LEN,
+    },
     flush_egress,
     general::GeneralOptions,
     get_control, interface_by_id,
@@ -119,8 +122,9 @@ impl UdpSocket {
     /// Creates a new UDP socket.
     pub fn new() -> Self {
         Self {
-            handle: SOCKET_SET.add(smol::Socket::new(
-                smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_RX_BUF_LEN]),
+            handle: SOCKET_SET.add(smol::Socket::new_budgeted(
+                UDP_RX_BUF_DEFAULT,
+                UDP_RX_PACKET_OVERHEAD,
                 smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_TX_BUF_LEN]),
             )),
             bind_lock: Mutex::new(()),
@@ -352,7 +356,7 @@ impl Configurable for UdpSocket {
                 **size = UDP_TX_BUF_LEN;
             }
             O::ReceiveBuffer(size) => {
-                **size = UDP_RX_BUF_LEN;
+                **size = self.with_smol_socket(|socket| socket.rx_buffer_budget());
             }
             O::Ipv4MulticastInterface(interface) => {
                 **interface = self.multicast.lock().output;
@@ -374,6 +378,12 @@ impl Configurable for UdpSocket {
         if let O::IpTos(tos) = option {
             self.general.set_ip_tos(*tos);
             self.sync_tracked_egress_ip_tos();
+            return Ok(true);
+        }
+
+        if let O::ReceiveBuffer(size) = option {
+            let effective = effective_udp_rx_buf_size(*size);
+            self.with_smol_socket(|socket| socket.set_rx_buffer_budget(effective));
             return Ok(true);
         }
 
@@ -679,68 +689,70 @@ impl SocketOps for UdpSocket {
                     Err(NetError::WouldBlock)
                 }
             } else {
+                let mut deliver = |src: &[u8], meta: UdpMetadata| -> NetResult<usize> {
+                    match &mut expected_remote {
+                        ExpectedRemote::Any(remote_addr) => {
+                            **remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
+                        }
+                        ExpectedRemote::AnyDiscard => {
+                            // recv() with no addr buffer and no peer — accept from any
+                        }
+                        ExpectedRemote::Expecting(expected) => {
+                            if (!expected.addr.is_unspecified()
+                                && expected.addr != meta.endpoint.addr)
+                                || (expected.port != 0 && expected.port != meta.endpoint.port)
+                            {
+                                return Err(NetError::WouldBlock);
+                            }
+                        }
+                    }
+                    if let Some(no_source) = options.no_source.as_deref_mut() {
+                        *no_source = false;
+                    }
+
+                    let read = dst.write(src)?;
+                    if read < src.len() {
+                        warn!("UDP message truncated: {} -> {} bytes", src.len(), read);
+                        if let Some(ref mut truncated) = options.truncated {
+                            **truncated = true;
+                        }
+                    }
+
+                    if let Some(cmsg) = options.cmsg.as_deref_mut()
+                        && let Some(traffic_class) = received_traffic_class(meta.meta)
+                    {
+                        match traffic_class {
+                            ReceivedTrafficClass::Ipv4(tos)
+                                if self.general.recv_traffic_class() =>
+                            {
+                                cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tos)));
+                            }
+                            ReceivedTrafficClass::Ipv4(tos) if self.general.recv_tos() => {
+                                cmsg.push(Box::new(IpCmsg::Ipv4Tos(tos)));
+                            }
+                            ReceivedTrafficClass::Ipv6(tclass)
+                                if self.general.recv_traffic_class() =>
+                            {
+                                cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tclass)));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
+                        src.len()
+                    } else {
+                        read
+                    })
+                };
+
                 let result = if options.flags.contains(RecvFlags::PEEK) {
-                    socket.peek().map(|(data, meta)| (data, *meta))
+                    socket.peek().map(|(src, meta)| deliver(src, *meta))
                 } else {
-                    socket.recv()
+                    socket.recv_with(deliver)
                 };
                 match result {
-                    Ok((src, meta)) => {
-                        match &mut expected_remote {
-                            ExpectedRemote::Any(remote_addr) => {
-                                **remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
-                            }
-                            ExpectedRemote::AnyDiscard => {
-                                // recv() with no addr buffer and no peer — accept from any
-                            }
-                            ExpectedRemote::Expecting(expected) => {
-                                if (!expected.addr.is_unspecified()
-                                    && expected.addr != meta.endpoint.addr)
-                                    || (expected.port != 0 && expected.port != meta.endpoint.port)
-                                {
-                                    return Err(NetError::WouldBlock);
-                                }
-                            }
-                        }
-                        if let Some(no_source) = options.no_source.as_deref_mut() {
-                            *no_source = false;
-                        }
-
-                        let read = dst.write(src)?;
-                        if read < src.len() {
-                            warn!("UDP message truncated: {} -> {} bytes", src.len(), read);
-                            if let Some(ref mut truncated) = options.truncated {
-                                **truncated = true;
-                            }
-                        }
-
-                        if let Some(cmsg) = options.cmsg.as_deref_mut()
-                            && let Some(traffic_class) = received_traffic_class(meta.meta)
-                        {
-                            match traffic_class {
-                                ReceivedTrafficClass::Ipv4(tos)
-                                    if self.general.recv_traffic_class() =>
-                                {
-                                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tos)));
-                                }
-                                ReceivedTrafficClass::Ipv4(tos) if self.general.recv_tos() => {
-                                    cmsg.push(Box::new(IpCmsg::Ipv4Tos(tos)));
-                                }
-                                ReceivedTrafficClass::Ipv6(tclass)
-                                    if self.general.recv_traffic_class() =>
-                                {
-                                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tclass)));
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
-                            src.len()
-                        } else {
-                            read
-                        })
-                    }
+                    Ok(res) => res,
                     Err(smol::RecvError::Exhausted) => Err(NetError::WouldBlock),
                     Err(smol::RecvError::Truncated) => {
                         unreachable!("UDP socket recv never returns Err(Truncated)")
@@ -899,3 +911,23 @@ fn max_payload_len(remote: IpAddress) -> usize {
     };
     protocol_limit.min(UDP_TX_BUF_LEN)
 }
+
+/// Computes the Linux-aligned effective `SO_RCVBUF` budget for a requested byte size:
+/// `max(UDP_RX_BUF_MIN, 2 * min(requested, UDP_RX_BUF_MAX_REQ))`.
+pub(crate) const fn effective_udp_rx_buf_size(requested: usize) -> usize {
+    let clamped = if requested > UDP_RX_BUF_MAX_REQ {
+        UDP_RX_BUF_MAX_REQ
+    } else {
+        requested
+    };
+    let doubled = clamped.saturating_mul(2);
+    if doubled < UDP_RX_BUF_MIN {
+        UDP_RX_BUF_MIN
+    } else {
+        doubled
+    }
+}
+
+#[cfg(all(test, feature = "host-test"))]
+#[path = "udp_rcvbuf_tests.rs"]
+mod rcvbuf_tests;

@@ -355,6 +355,20 @@ mod conv {
         }
     }
 
+    pub struct SockBufSize;
+
+    impl SockBufSize {
+        pub fn sys_to_rust(val: i32) -> StarryResult<usize> {
+            // Linux sock_setsockopt() casts the signed int to u32 before
+            // clamping against sysctl_rmem_max and doubling.
+            Ok((val as u32) as usize)
+        }
+
+        pub fn rust_to_sys(val: usize) -> StarryResult<i32> {
+            i32::try_from(val).map_err(|_| StarryError::InvalidInput)
+        }
+    }
+
     pub struct IntBool;
 
     impl IntBool {
@@ -414,7 +428,7 @@ macro_rules! call_dispatch {
             (SOL_SOCKET, SO_ERROR) => Error,
             (SOL_SOCKET, SO_DONTROUTE) => DontRoute as IntBool,   // stored but routing logic ignores it
             (SOL_SOCKET, SO_SNDBUF) => SendBuffer as Int<usize>,  // TODO: set is no-op, smoltcp uses fixed buffer
-            (SOL_SOCKET, SO_RCVBUF) => ReceiveBuffer as Int<usize>,// TODO: set is no-op, smoltcp uses fixed buffer
+            (SOL_SOCKET, SO_RCVBUF) => ReceiveBuffer as SockBufSize,
             (SOL_SOCKET, SO_KEEPALIVE) => KeepAlive as IntBool,
             (SOL_SOCKET, SO_RCVTIMEO) => ReceiveTimeout as Duration,
             (SOL_SOCKET, SO_SNDTIMEO) => SendTimeout as Duration,
@@ -913,6 +927,13 @@ fn net_opt_normalization_rules_hold_for_test() -> bool {
     // normalize_ipv6_tclass: out of range fails
     assert!(normalize_ipv6_tclass(256).is_err());
     assert!(normalize_ipv6_tclass(-2).is_err());
+
+    // SockBufSize: matches Linux u32 cast for negative i32 and checked i32 readback
+    assert!(conv::SockBufSize::sys_to_rust(0).unwrap() == 0);
+    assert!(conv::SockBufSize::sys_to_rust(8192).unwrap() == 8192);
+    assert!(conv::SockBufSize::sys_to_rust(-1).unwrap() == u32::MAX as usize);
+    assert!(conv::SockBufSize::rust_to_sys(16384).unwrap() == 16384);
+    assert!(conv::SockBufSize::rust_to_sys(usize::MAX).is_err());
 
     const {
         assert!(IP_TOS_ECN_MASK == 0x03);
