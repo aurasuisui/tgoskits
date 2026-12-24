@@ -74,7 +74,6 @@ impl Point {
 /// Validate a DT `volt-mem-read-margin` table (non-empty even-length list of
 /// `(voltage_uv, margin)` pairs with positive strictly descending thresholds
 /// and margins in `1..=4`) and select the margin for `uv`.
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub(super) fn select_read_margin(cells: &[u32], uv: u32) -> Option<u32> {
     let (pairs, remainder) = cells.as_chunks::<2>();
     if pairs.is_empty() || !remainder.is_empty() {
@@ -132,10 +131,27 @@ pub(super) trait Hardware {
     fn set_rate(&mut self, hz: u32) -> Result<(), Error>;
 }
 
-fn verify(hw: &mut impl Hardware, expected: State, meter: &Meter) -> Result<(), Error> {
+fn verify(
+    hw: &mut impl Hardware,
+    expected: State,
+    meter: &Meter,
+    include_margin: bool,
+) -> Result<(), Error> {
     meter.check_online()?;
     let actual = hw.read()?;
-    log::info!("rknpu opp readback hz={} uv={}", actual.hz, actual.uv);
+    if include_margin
+        || actual.read_margin != expected.read_margin
+        || actual.read_margin != IDLE.read_margin()
+    {
+        log::info!(
+            "rknpu opp readback hz={} uv={} sram_rm={}",
+            actual.hz,
+            actual.uv,
+            actual.read_margin
+        );
+    } else {
+        log::info!("rknpu opp readback hz={} uv={}", actual.hz, actual.uv);
+    }
     if actual == expected {
         Ok(())
     } else {
@@ -152,7 +168,7 @@ fn step_rate(
     meter.check_online()?;
     hw.set_rate(hz)?;
     let expected = State { hz, ..*current };
-    verify(hw, expected, meter)?;
+    verify(hw, expected, meter, false)?;
     *current = expected;
     Ok(())
 }
@@ -166,7 +182,7 @@ fn step_voltage(
     meter.check_online()?;
     hw.set_voltage(uv)?;
     let expected = State { uv, ..*current };
-    verify(hw, expected, meter)?;
+    verify(hw, expected, meter, false)?;
     *current = expected;
     Ok(())
 }
@@ -183,7 +199,7 @@ fn step_read_margin(
         read_margin,
         ..*current
     };
-    verify(hw, expected, meter)?;
+    verify(hw, expected, meter, true)?;
     *current = expected;
     Ok(())
 }
@@ -952,11 +968,11 @@ mod tests {
         );
     }
 
-    #[derive(Clone, Copy)]
     enum StepFault {
         WriteFailAt(usize),
         ReadFailAt(usize, Error),
         StaleWriteAt(usize),
+        QuarantineAtRead(usize, Arc<Meter>),
     }
 
     struct RailAndMarginHw {
@@ -1003,10 +1019,12 @@ mod tests {
 
     impl Hardware for RailAndMarginHw {
         fn read(&mut self) -> Result<State, Error> {
-            if let Some(StepFault::ReadFailAt(n, err)) = self.fault
-                && self.writes == n
-            {
-                return Err(err);
+            match &self.fault {
+                Some(StepFault::ReadFailAt(n, err)) if self.writes == *n => return Err(*err),
+                Some(StepFault::QuarantineAtRead(n, meter)) if self.writes == *n => {
+                    meter.quarantine();
+                }
+                _ => {}
             }
             Ok(self.at)
         }
@@ -1124,72 +1142,64 @@ mod tests {
             (PEAK, ACTIVE),
             (PEAK, HIGH),
         ];
-        let faults = [
-            StepFault::WriteFailAt(1),
-            StepFault::WriteFailAt(2),
-            StepFault::WriteFailAt(3),
-            StepFault::WriteFailAt(4),
-            StepFault::ReadFailAt(1, Error::PowerRead),
-            StepFault::ReadFailAt(2, Error::PowerRead),
-            StepFault::ReadFailAt(3, Error::PowerRead),
-            StepFault::ReadFailAt(4, Error::PowerRead),
-            StepFault::StaleWriteAt(1),
-            StepFault::StaleWriteAt(2),
-            StepFault::StaleWriteAt(3),
-            StepFault::StaleWriteAt(4),
-        ];
         for (from, to) in transitions {
-            for fault in faults {
-                for recovery in OPPS {
-                    let mut hw = RailAndMarginHw::new(from);
-                    hw.fault = Some(fault);
-                    let mut control = Governor::with_max_hz(hw, clock, PEAK.hz);
-                    let mut failed = None;
-                    let result = control.request(to.hz, |token| {
-                        failed = Some(token);
-                        Ok(())
-                    });
-                    assert!(result.is_err(), "expected fault for {from:?} -> {to:?}");
-                    drop(failed);
-                    assert!(matches!(
-                        control.meter.admission_epoch(),
-                        Err(Error::PowerSuspended)
-                    ));
-                    // Verify the exact (300 MHz, 875 mV, rm=2) intermediate states at the
-                    // critical 855 mV boundary fault points are observable and never lock up.
-                    let expected_mid = State {
-                        hz: INTERMEDIATE_HZ,
-                        uv: PEAK.uv,
-                        read_margin: 2,
-                    };
-                    if matches!(
-                        (from.read_margin(), fault),
-                        (2, StepFault::WriteFailAt(3) | StepFault::ReadFailAt(2, _))
-                            | (1, StepFault::WriteFailAt(3) | StepFault::ReadFailAt(2, _))
-                    ) {
-                        assert_eq!(control.hw.at, expected_mid);
-                        control.hw.fault = None;
-                        assert_eq!(control.read(), Ok(expected_mid.point()));
-                    } else {
-                        control.hw.fault = None;
-                        assert!(control.read().is_ok());
-                    }
-
-                    control.hw.writes = 0;
-                    control.hw.events.clear();
-                    let mut worker = None;
-                    assert_eq!(
-                        control.request(recovery.hz, |token| {
-                            worker = Some(token);
+            for step in 1..=4 {
+                for kind in 0..3 {
+                    for recovery in OPPS {
+                        let fault = match kind {
+                            0 => StepFault::WriteFailAt(step),
+                            1 => StepFault::ReadFailAt(step, Error::PowerRead),
+                            _ => StepFault::StaleWriteAt(step),
+                        };
+                        let mut hw = RailAndMarginHw::new(from);
+                        hw.fault = Some(fault);
+                        let mut control = Governor::with_max_hz(hw, clock, PEAK.hz);
+                        let mut failed = None;
+                        let result = control.request(to.hz, |token| {
+                            failed = Some(token);
                             Ok(())
-                        }),
-                        Ok(recovery.hz)
-                    );
-                    assert_eq!(control.hw.at, recovery.state());
-                    assert_eq!(control.read(), Ok(recovery));
-                    let epoch = control.meter.admission_epoch().unwrap();
-                    drop(control.meter.begin(3, epoch).unwrap());
-                    control.poll(&worker.unwrap()).unwrap();
+                        });
+                        assert!(result.is_err(), "expected fault for {from:?} -> {to:?}");
+                        drop(failed);
+                        assert!(matches!(
+                            control.meter.admission_epoch(),
+                            Err(Error::PowerSuspended)
+                        ));
+                        // Verify the exact (300 MHz, 875 mV, rm=2) intermediate states at the
+                        // critical 855 mV boundary fault points are observable and never lock up.
+                        let expected_mid = State {
+                            hz: INTERMEDIATE_HZ,
+                            uv: PEAK.uv,
+                            read_margin: 2,
+                        };
+                        if matches!(
+                            control.hw.fault,
+                            Some(StepFault::WriteFailAt(3) | StepFault::ReadFailAt(2, _))
+                        ) {
+                            assert_eq!(control.hw.at, expected_mid);
+                            control.hw.fault = None;
+                            assert_eq!(control.read(), Ok(expected_mid.point()));
+                        } else {
+                            control.hw.fault = None;
+                            assert!(control.read().is_ok());
+                        }
+
+                        control.hw.writes = 0;
+                        control.hw.events.clear();
+                        let mut worker = None;
+                        assert_eq!(
+                            control.request(recovery.hz, |token| {
+                                worker = Some(token);
+                                Ok(())
+                            }),
+                            Ok(recovery.hz)
+                        );
+                        assert_eq!(control.hw.at, recovery.state());
+                        assert_eq!(control.read(), Ok(recovery));
+                        let epoch = control.meter.admission_epoch().unwrap();
+                        drop(control.meter.begin(3, epoch).unwrap());
+                        control.poll(&worker.unwrap()).unwrap();
+                    }
                 }
             }
         }
@@ -1424,5 +1434,39 @@ mod tests {
         assert_eq!(select_read_margin(&[855_000, 1, 855_000, 2], 875_000), None);
         assert_eq!(select_read_margin(&[855_000, 1, 765_000, 0], 875_000), None);
         assert_eq!(select_read_margin(&[855_000, 1, 765_000, 5], 875_000), None);
+    }
+
+    #[test]
+    fn quarantine_mid_margin_transition_stops_further_writes_and_retires_worker() {
+        for (from, to) in [(ACTIVE, PEAK), (PEAK, IDLE)] {
+            for stop_step in 1..=4 {
+                NOW.set(0);
+                let mut control = Governor::with_max_hz(RailAndMarginHw::new(from), clock, PEAK.hz);
+                let mut worker = None;
+                assert_eq!(
+                    control.request(from.hz, |token| {
+                        worker = Some(token);
+                        Ok(())
+                    }),
+                    Ok(from.hz)
+                );
+                let worker = worker.unwrap();
+                let meter = Arc::clone(&control.meter);
+                control.hw.writes = 0;
+                control.hw.events.clear();
+                control.hw.fault = Some(StepFault::QuarantineAtRead(stop_step, meter));
+                assert_eq!(
+                    control.request(to.hz, |_| panic!("duplicate worker")),
+                    Err(Error::Quarantined)
+                );
+                assert_eq!(control.hw.writes, stop_step);
+                assert_eq!(control.poll(&worker), Err(Error::NotFound));
+                assert_eq!(
+                    control.request(IDLE.hz, |_| panic!("quarantined")),
+                    Err(Error::Quarantined)
+                );
+                assert_eq!(control.hw.writes, stop_step);
+            }
+        }
     }
 }
