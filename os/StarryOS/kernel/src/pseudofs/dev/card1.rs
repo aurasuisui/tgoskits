@@ -2126,5 +2126,21 @@ mod tests {
         assert_eq!(wrap.insert(402, 0x7000_0000, 0x1000), Ok(u32::MAX));
         assert_eq!(wrap.insert(403, 0x8000_0000, 0x1000), Ok(2));
         assert_eq!(wrap.find_cpu_range(0x8000_0000, 0, 0x1000), Some(403));
+
+        // Same-base smaller handle imported after larger handle must not shadow larger span;
+        // tied max_size entries keep max_size until the last max entry is removed;
+        // overflowing synthetic (base + size > u64::MAX) entry is safely skipped.
+        let mut edge = HandleTable::new();
+        let full = edge.insert(501, 0x2000_0000, 0x4000).unwrap();
+        let _head = edge.insert(502, 0x2000_0000, 0x1000).unwrap();
+        let tie = edge.insert(503, 0x3000_0000, 0x4000).unwrap();
+        let overflow = edge.insert(504, u64::MAX - 0x100, 0x1000).unwrap();
+        assert_eq!(edge.find_cpu_range(0x2000_0000, 0, 0x2000), Some(501));
+        assert_eq!(edge.find_cpu_range(u64::MAX - 0x80, 0, 0x10), None);
+        assert_eq!(edge.remove(overflow), Ok(504));
+        assert_eq!(edge.remove(full), Ok(501));
+        assert_eq!(edge.max_size, 0x4000);
+        assert_eq!(edge.remove(tie), Ok(503));
+        assert_eq!(edge.max_size, 0x1000);
     }
 }
