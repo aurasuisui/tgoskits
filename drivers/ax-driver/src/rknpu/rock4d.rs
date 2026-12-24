@@ -1,4 +1,4 @@
-use alloc::format;
+use alloc::{format, vec::Vec};
 use core::time::Duration;
 
 use axklib::{mmio::ioremap_raw, time::busy_wait};
@@ -14,13 +14,17 @@ use rdrive::probe::{
 
 use super::{
     Error, NPU_SUPPLY,
-    power::{ACTIVE, Governor, Hardware, IDLE, Point},
+    power::{
+        ACTIVE, Governor, Hardware, IDLE, INTERMEDIATE_HZ, OPPS, PEAK, Point, State,
+        select_read_margin,
+    },
 };
 use crate::soc::rockchip::polled_i2c::Rk3xI2c;
 
 const FIXED_HZ: u64 = 800_000_000;
 const BOOT_HZ: u64 = 198_000_000;
 const PCLK_NPUTOP_ROOT: u32 = 239;
+const NPU_GRF_RM_REGS: [(usize, u32); 3] = [(0x08, 0x1c), (0x0c, 0x3c), (0x10, 0x1c)];
 
 pub(super) fn configure_fixed_rate(
     npu: NodeType<'_>,
@@ -137,15 +141,12 @@ fn prepare_working_point(
         .as_node()
         .get_property("volt-mem-read-margin")
         .ok_or_else(|| OnProbeError::other("NPU SRAM read-margin table missing"))?;
-    let mut pairs = margin.get_u32_iter();
-    let read_margin = core::iter::from_fn(|| Some((pairs.next()?, pairs.next()?)))
-        .find_map(|(minimum, margin)| (actual >= minimum).then_some(margin))
-        .filter(|&margin| (1..=4).contains(&margin))
-        .ok_or_else(|| {
-            OnProbeError::other("NPU SRAM read margin unavailable for the measured rail")
-        })?;
+    let margin_cells: Vec<u32> = margin.get_u32_iter().collect();
+    let read_margin = select_read_margin(&margin_cells, actual).ok_or_else(|| {
+        OnProbeError::other("NPU SRAM read margin unavailable for the measured rail")
+    })?;
     // RK3576 NPU GRF uses high-halfword write enables for the SRAM read margin.
-    for (offset, mask) in [(0x08, 0x1c), (0x0c, 0x3c), (0x10, 0x1c)] {
+    for (offset, mask) in NPU_GRF_RM_REGS {
         let value = read_margin << 2;
         grf.write::<u32>(offset, (mask << 16) | value);
         if grf.read::<u32>(offset) & mask != value {
@@ -163,16 +164,36 @@ fn prepare_working_point(
         && read_margin == 2
         && actual == ACTIVE.uv
         && boot_uv <= IDLE.uv
-        && supports_pair(table, rail, calibration)
+        && supports_opps(table, rail, calibration, &margin_cells, &OPPS)
     {
-        info!("rknpu qualified OPPs 700 MHz/775 mV and 800 MHz/800 mV");
-        Some(Governor::new(
+        info!("rknpu qualified OPPs 700/775, 800/800, 900/850, 950 MHz/875 mV");
+        Some(Governor::with_max_hz(
             Board {
                 clock: clock.clone(),
                 i2c,
                 grf,
+                max_hz: PEAK.hz,
             },
             axklib::time::monotonic_nanos,
+            PEAK.hz,
+        ))
+    } else if specification == 1
+        && bin == 0
+        && read_margin == 2
+        && actual == ACTIVE.uv
+        && boot_uv <= IDLE.uv
+        && supports_opps(table, rail, calibration, &margin_cells, &[IDLE, ACTIVE])
+    {
+        info!("rknpu qualified OPPs 700 MHz/775 mV and 800 MHz/800 mV");
+        Some(Governor::with_max_hz(
+            Board {
+                clock: clock.clone(),
+                i2c,
+                grf,
+                max_hz: ACTIVE.hz,
+            },
+            axklib::time::monotonic_nanos,
+            ACTIVE.hz,
         ))
     } else {
         None
@@ -431,6 +452,7 @@ pub(super) struct Board {
     clock: ClockLine,
     i2c: Rk3xI2c,
     grf: MmioRaw,
+    max_hz: u32,
 }
 
 impl Board {
@@ -441,28 +463,41 @@ impl Board {
             .map_err(|_| Error::PowerRead)?;
         Ok(byte[0])
     }
+
+    fn read_margin(&self) -> Result<u32, Error> {
+        let mut values = NPU_GRF_RM_REGS
+            .into_iter()
+            .map(|(offset, mask)| (self.grf.read::<u32>(offset) & mask) >> 2);
+        let first = values.next().ok_or(Error::InvalidData)?;
+        if !(1..=4).contains(&first) || values.any(|value| value != first) {
+            return Err(Error::InvalidData);
+        }
+        Ok(first)
+    }
 }
 
 impl Hardware for Board {
-    fn read(&mut self) -> Result<Point, Error> {
+    fn read(&mut self) -> Result<State, Error> {
         if self.read_reg(RK806_POWER_EN0)? & 2 == 0
             || self.read_reg(RK806_BUCK2_CONTROL)? & 0xf0 != 0
-            || [(0x08, 0x1c), (0x0c, 0x3c), (0x10, 0x1c)]
-                .iter()
-                .any(|&(offset, mask)| self.grf.read::<u32>(offset) & mask != 2 << 2)
         {
             return Err(Error::InvalidData);
         }
+        let read_margin = self.read_margin()?;
         let selector = self.read_reg(RK806_BUCK2_ON_VSEL)?;
         let hz = self.clock.rate().map_err(|_| Error::InvalidData)?;
-        Ok(Point {
+        Ok(State {
             hz: u32::try_from(hz).map_err(|_| Error::InvalidData)?,
             uv: BASE_UV + u32::from(selector) * STEP_UV,
+            read_margin,
         })
     }
 
     fn set_voltage(&mut self, uv: u32) -> Result<(), Error> {
-        if uv != IDLE.uv && uv != ACTIVE.uv {
+        if !OPPS
+            .into_iter()
+            .any(|opp| opp.hz <= self.max_hz && opp.uv == uv)
+        {
             return Err(Error::InvalidData);
         }
         let selector = ((uv - BASE_UV) / STEP_UV) as u8;
@@ -474,7 +509,29 @@ impl Hardware for Board {
         Ok(())
     }
 
+    fn set_read_margin(&mut self, read_margin: u32) -> Result<(), Error> {
+        if !OPPS
+            .into_iter()
+            .any(|opp| opp.hz <= self.max_hz && opp.read_margin() == read_margin)
+        {
+            return Err(Error::InvalidData);
+        }
+        info!("rknpu opp write sram_rm={read_margin}");
+        let value = read_margin << 2;
+        for (offset, mask) in NPU_GRF_RM_REGS {
+            self.grf.write::<u32>(offset, (mask << 16) | value);
+        }
+        Ok(())
+    }
+
     fn set_rate(&mut self, hz: u32) -> Result<(), Error> {
+        let allowed = OPPS
+            .into_iter()
+            .any(|opp| opp.hz <= self.max_hz && opp.hz == hz)
+            || (self.max_hz >= PEAK.hz && hz == INTERMEDIATE_HZ);
+        if !allowed {
+            return Err(Error::InvalidData);
+        }
         info!("rknpu opp write clock hz={hz}");
         self.clock
             .set_rate(u64::from(hz))
@@ -482,10 +539,81 @@ impl Hardware for Board {
     }
 }
 
-// These two OPPs share SRAM read margin 2. Require the whole voltage-grade
-// mask, the cold floor, and the most conservative DT target at each rate.
-// An unqualified board stays on its original fixed-rate path.
-fn supports_pair(table: NodeType<'_>, rail: NodeType<'_>, calibration: [u8; 6]) -> bool {
+fn find_bin0_opp<'a>(table: NodeType<'a>, hz: u32) -> Option<NodeType<'a>> {
+    let mut matches = child_nodes(table).into_iter().filter(|node| {
+        node.as_node()
+            .get_property("opp-hz")
+            .and_then(|prop| prop.get_u64())
+            == Some(u64::from(hz))
+            && node
+                .as_node()
+                .get_property("opp-supported-hw")
+                .and_then(|prop| prop.get_u32_iter().next())
+                .is_some_and(|mask| mask & 1 != 0)
+    });
+    let opp = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let hw = opp.as_node().get_property("opp-supported-hw")?;
+    let mut cells = hw.get_u32_iter();
+    if cells.next().is_some_and(|value| value & 1 != 0) && cells.next() == Some(0xffff) {
+        Some(opp)
+    } else {
+        None
+    }
+}
+
+fn supports_intermediate_opp(table: NodeType<'_>, calibration: [u8; 6], opps: &[Point]) -> bool {
+    let Ok(threshold_khz) = property_u32(table, "intermediate-threshold-freq") else {
+        return false;
+    };
+    if u64::from(threshold_khz).checked_mul(1000) != Some(u64::from(INTERMEDIATE_HZ)) {
+        return false;
+    }
+    let Some(opp) = find_bin0_opp(table, INTERMEDIATE_HZ) else {
+        return false;
+    };
+    for grade in 0..=16 {
+        let key = if grade == 0 {
+            alloc::string::String::from("opp-microvolt")
+        } else {
+            format!("opp-microvolt-L{}", grade - 1)
+        };
+        let Some(prop) = opp.as_node().get_property(&key) else {
+            if grade == 0 {
+                return false;
+            }
+            continue;
+        };
+        let mut cells = prop.get_u32_iter();
+        let (Some(base), Some(lo), Some(hi)) = (cells.next(), cells.next(), cells.next()) else {
+            return false;
+        };
+        let calibrated = calibrated_voltage(u64::from(INTERMEDIATE_HZ), base, hi, calibration);
+        if calibrated > IDLE.uv
+            || !opps
+                .iter()
+                .all(|point| (lo..=hi).contains(&point.uv) && calibrated <= point.uv)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Require the whole voltage-grade mask, the cold floor, the most conservative
+// DT target, and the matching SRAM read-margin entry at each qualified OPP.
+// When any qualified OPP crosses the read-margin boundary, also require the
+// DT intermediate threshold and its 300 MHz OPP. An unqualified board stays on
+// its original fixed-rate path.
+fn supports_opps(
+    table: NodeType<'_>,
+    rail: NodeType<'_>,
+    calibration: [u8; 6],
+    margin_cells: &[u32],
+    opps: &[Point],
+) -> bool {
     let Ok(cold) = property_u32(table, "rockchip,low-temp-min-volt") else {
         return false;
     };
@@ -495,25 +623,19 @@ fn supports_pair(table: NodeType<'_>, rail: NodeType<'_>, calibration: [u8; 6]) 
     let Ok(maximum) = property_u32(rail, "regulator-max-microvolt") else {
         return false;
     };
-    [IDLE, ACTIVE].into_iter().all(|point| {
+    let needs_margin_switch = opps
+        .iter()
+        .any(|point| point.read_margin() != IDLE.read_margin());
+    if needs_margin_switch && !supports_intermediate_opp(table, calibration, opps) {
+        return false;
+    }
+    opps.iter().copied().all(|point| {
         if !(minimum.max(cold)..=maximum).contains(&point.uv) {
             return false;
         }
-        let Some(opp) = child_nodes(table).into_iter().find(|node| {
-            node.as_node()
-                .get_property("opp-hz")
-                .and_then(|p| p.get_u64())
-                == Some(u64::from(point.hz))
-        }) else {
+        let Some(opp) = find_bin0_opp(table, point.hz) else {
             return false;
         };
-        let Some(hw) = opp.as_node().get_property("opp-supported-hw") else {
-            return false;
-        };
-        let mut hw = hw.get_u32_iter();
-        if !hw.next().is_some_and(|value| value & 1 != 0) || hw.next() != Some(0xffff) {
-            return false;
-        }
         let mut conservative = 0;
         for grade in 0..=16 {
             let key = if grade == 0 {
@@ -542,12 +664,7 @@ fn supports_pair(table: NodeType<'_>, rail: NodeType<'_>, calibration: [u8; 6]) 
                 calibration,
             ));
         }
-        let Some(margin) = table.as_node().get_property("volt-mem-read-margin") else {
-            return false;
-        };
-        let mut pairs = margin.get_u32_iter();
-        let rm = core::iter::from_fn(|| Some((pairs.next()?, pairs.next()?)))
-            .find_map(|(uv, rm)| (point.uv >= uv).then_some(rm));
-        conservative == point.uv && rm == Some(2)
+        conservative == point.uv
+            && select_read_margin(margin_cells, point.uv) == Some(point.read_margin())
     })
 }
