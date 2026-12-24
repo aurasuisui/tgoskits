@@ -1,4 +1,4 @@
-//! Two operating points qualified for the ROCK 4D NPU. All cores share a rail.
+//! Operating points qualified for the ROCK 4D NPU. All cores share a rail.
 
 use alloc::sync::{Arc, Weak};
 
@@ -12,6 +12,25 @@ pub(super) struct Point {
     pub uv: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct State {
+    pub hz: u32,
+    pub uv: u32,
+    pub read_margin: u32,
+}
+
+impl State {
+    pub(super) const fn point(self) -> Point {
+        Point {
+            hz: self.hz,
+            uv: self.uv,
+        }
+    }
+}
+
+// DT intermediate-threshold-freq (300 MHz): GRF SRAM read margin must only
+// change while the NPU clock is confirmed at or below this threshold.
+pub(super) const INTERMEDIATE_HZ: u32 = 300_000_000;
 pub(super) const IDLE: Point = Point {
     hz: 700_000_000,
     uv: 775_000,
@@ -20,23 +39,100 @@ pub(super) const ACTIVE: Point = Point {
     hz: 800_000_000,
     uv: 800_000,
 };
+pub(super) const HIGH: Point = Point {
+    hz: 900_000_000,
+    uv: 850_000,
+};
+pub(super) const PEAK: Point = Point {
+    hz: 950_000_000,
+    uv: 875_000,
+};
+pub(super) const OPPS: [Point; 4] = [IDLE, ACTIVE, HIGH, PEAK];
+// RK3576 rock-4d.dtb volt-mem-read-margin selects margin 1 at >= 855 mV, else 2.
+pub(super) const SRAM_RM1_MIN_UV: u32 = 855_000;
 
 impl Point {
-    pub fn for_rate(hz: u32) -> Result<Self, Error> {
-        [IDLE, ACTIVE]
-            .into_iter()
-            .find(|opp| opp.hz == hz)
+    pub(super) const fn read_margin(self) -> u32 {
+        if self.uv >= SRAM_RM1_MIN_UV { 1 } else { 2 }
+    }
+
+    pub(super) const fn state(self) -> State {
+        State {
+            hz: self.hz,
+            uv: self.uv,
+            read_margin: self.read_margin(),
+        }
+    }
+
+    pub fn for_rate_within(hz: u32, max_hz: u32) -> Result<Self, Error> {
+        OPPS.into_iter()
+            .find(|opp| opp.hz == hz && opp.hz <= max_hz)
             .ok_or(Error::InvalidData)
     }
 }
 
+/// Validate a DT `volt-mem-read-margin` table (non-empty even-length list of
+/// `(voltage_uv, margin)` pairs with positive strictly descending thresholds
+/// and margins in `1..=4`) and select the margin for `uv`.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(super) fn select_read_margin(cells: &[u32], uv: u32) -> Option<u32> {
+    let (pairs, remainder) = cells.as_chunks::<2>();
+    if pairs.is_empty() || !remainder.is_empty() {
+        return None;
+    }
+    let mut previous_uv: Option<u32> = None;
+    let mut selected = None;
+    for &[threshold_uv, margin] in pairs {
+        if threshold_uv == 0
+            || !(1..=4).contains(&margin)
+            || previous_uv.is_some_and(|prev| prev <= threshold_uv)
+        {
+            return None;
+        }
+        previous_uv = Some(threshold_uv);
+        if selected.is_none() && uv >= threshold_uv {
+            selected = Some(margin);
+        }
+    }
+    selected
+}
+
+fn is_valid_state(state: State, max_hz: u32) -> bool {
+    let Some(volt_opp) = OPPS
+        .into_iter()
+        .find(|opp| opp.uv == state.uv && opp.hz <= max_hz)
+    else {
+        return false;
+    };
+    let rate_ok = if state.hz == INTERMEDIATE_HZ {
+        max_hz >= PEAK.hz
+    } else {
+        OPPS.into_iter()
+            .find(|opp| opp.hz == state.hz && opp.hz <= max_hz)
+            .is_some_and(|rate| state.uv >= rate.uv)
+    };
+    if !rate_ok {
+        return false;
+    }
+    if state.hz == PEAK.hz {
+        state.read_margin == PEAK.read_margin()
+    } else if state.uv >= SRAM_RM1_MIN_UV {
+        // On the >= 855 mV rail at <= 900 MHz (including 300 MHz), both
+        // rm=1 and rm=2 are safe recoverable intermediate states.
+        state.read_margin == 1 || state.read_margin == 2
+    } else {
+        state.read_margin == volt_opp.read_margin()
+    }
+}
+
 pub(super) trait Hardware {
-    fn read(&mut self) -> Result<Point, Error>;
+    fn read(&mut self) -> Result<State, Error>;
     fn set_voltage(&mut self, uv: u32) -> Result<(), Error>;
+    fn set_read_margin(&mut self, read_margin: u32) -> Result<(), Error>;
     fn set_rate(&mut self, hz: u32) -> Result<(), Error>;
 }
 
-fn verify(hw: &mut impl Hardware, expected: Point, meter: &Meter) -> Result<(), Error> {
+fn verify(hw: &mut impl Hardware, expected: State, meter: &Meter) -> Result<(), Error> {
     meter.check_online()?;
     let actual = hw.read()?;
     log::info!("rknpu opp readback hz={} uv={}", actual.hz, actual.uv);
@@ -47,48 +143,106 @@ fn verify(hw: &mut impl Hardware, expected: Point, meter: &Meter) -> Result<(), 
     }
 }
 
-/// Never advance past an unconfirmed write. Both intermediate states
-/// keep the slower clock on the higher voltage.
-fn transition(hw: &mut impl Hardware, hz: u32, meter: &Meter) -> Result<Point, Error> {
-    let target = Point::for_rate(hz)?;
+fn step_rate(
+    hw: &mut impl Hardware,
+    current: &mut State,
+    hz: u32,
+    meter: &Meter,
+) -> Result<(), Error> {
+    meter.check_online()?;
+    hw.set_rate(hz)?;
+    let expected = State { hz, ..*current };
+    verify(hw, expected, meter)?;
+    *current = expected;
+    Ok(())
+}
+
+fn step_voltage(
+    hw: &mut impl Hardware,
+    current: &mut State,
+    uv: u32,
+    meter: &Meter,
+) -> Result<(), Error> {
+    meter.check_online()?;
+    hw.set_voltage(uv)?;
+    let expected = State { uv, ..*current };
+    verify(hw, expected, meter)?;
+    *current = expected;
+    Ok(())
+}
+
+fn step_read_margin(
+    hw: &mut impl Hardware,
+    current: &mut State,
+    read_margin: u32,
+    meter: &Meter,
+) -> Result<(), Error> {
+    meter.check_online()?;
+    hw.set_read_margin(read_margin)?;
+    let expected = State {
+        read_margin,
+        ..*current
+    };
+    verify(hw, expected, meter)?;
+    *current = expected;
+    Ok(())
+}
+
+/// Never advance past an unconfirmed write. Every intermediate state
+/// keeps the slower clock on the higher voltage, and SRAM read-margin
+/// updates happen only while confirmed at `INTERMEDIATE_HZ` (300 MHz).
+fn transition(hw: &mut impl Hardware, hz: u32, max_hz: u32, meter: &Meter) -> Result<Point, Error> {
+    let target = Point::for_rate_within(hz, max_hz)?;
+    let target_state = target.state();
     meter.check_online()?;
     // A regulator bus error is retryable only before any write. Never replay
     // a write or retry its verification against a possibly changed rail.
-    let current = match hw.read() {
+    let mut current = match hw.read() {
         Err(Error::PowerRead) => {
             meter.check_online()?;
             hw.read()?
         }
         read => read?,
     };
-    let safe = Point {
-        hz: IDLE.hz,
-        uv: ACTIVE.uv,
-    };
-    // A failed second write may have left the verified intermediate point.
-    // A fresh read is mandatory before resuming either direction.
-    if current == target {
+    // A failed write or readback may have left a verified intermediate state.
+    // A fresh read is mandatory before resuming in any direction.
+    if current == target_state {
         return Ok(target);
     }
-    if current != safe {
-        if current != Point::for_rate(current.hz)? {
-            return Err(Error::InvalidData);
-        }
-        meter.check_online()?;
-        if target == ACTIVE {
-            hw.set_voltage(target.uv)?;
-        } else {
-            hw.set_rate(target.hz)?;
-        }
-        verify(hw, safe, meter)?;
+    if !is_valid_state(current, max_hz) {
+        return Err(Error::InvalidData);
     }
-    meter.check_online()?;
-    if target == ACTIVE {
-        hw.set_rate(target.hz)?;
-    } else {
-        hw.set_voltage(target.uv)?;
+
+    if current.read_margin != target_state.read_margin {
+        if current.hz != INTERMEDIATE_HZ {
+            step_rate(hw, &mut current, INTERMEDIATE_HZ, meter)?;
+        }
+        if target_state.uv > current.uv {
+            step_voltage(hw, &mut current, target_state.uv, meter)?;
+        }
+        step_read_margin(hw, &mut current, target_state.read_margin, meter)?;
+        if target_state.uv < current.uv {
+            step_voltage(hw, &mut current, target_state.uv, meter)?;
+        }
+        if current.hz != target_state.hz {
+            step_rate(hw, &mut current, target_state.hz, meter)?;
+        }
+    } else if target_state.uv > current.uv {
+        step_voltage(hw, &mut current, target_state.uv, meter)?;
+        if current.hz != target_state.hz {
+            step_rate(hw, &mut current, target_state.hz, meter)?;
+        }
+    } else if target_state.uv < current.uv {
+        if current.hz > target_state.hz {
+            step_rate(hw, &mut current, target_state.hz, meter)?;
+        }
+        step_voltage(hw, &mut current, target_state.uv, meter)?;
+        if current.hz != target_state.hz {
+            step_rate(hw, &mut current, target_state.hz, meter)?;
+        }
+    } else if current.hz != target_state.hz {
+        step_rate(hw, &mut current, target_state.hz, meter)?;
     }
-    verify(hw, target, meter)?;
     Ok(target)
 }
 
@@ -191,12 +345,19 @@ pub(super) struct Governor<H> {
     pub(super) meter: Arc<Meter>,
     worker: Weak<()>,
     point: Point,
+    active: Point,
+    max_hz: u32,
     previous_ns: u64,
     quiet: u8,
 }
 
 impl<H: Hardware> Governor<H> {
+    #[cfg(test)]
     pub(super) fn new(hw: H, clock: fn() -> u64) -> Self {
+        Self::with_max_hz(hw, clock, PEAK.hz)
+    }
+
+    pub(super) fn with_max_hz(hw: H, clock: fn() -> u64, max_hz: u32) -> Self {
         Self {
             hw,
             meter: Arc::new(Meter {
@@ -205,17 +366,23 @@ impl<H: Hardware> Governor<H> {
             }),
             worker: Weak::new(),
             point: ACTIVE,
+            active: ACTIVE,
+            max_hz,
             previous_ns: 0,
             quiet: 0,
         }
     }
 
     pub(super) fn read(&mut self) -> Result<Point, Error> {
-        self.hw.read()
+        let state = self.hw.read()?;
+        if !is_valid_state(state, self.max_hz) {
+            return Err(Error::InvalidData);
+        }
+        Ok(state.point())
     }
 
     fn switch(&mut self, target: Point, new_worker: bool) -> Result<(), Error> {
-        let result = transition(&mut self.hw, target.hz, &self.meter);
+        let result = transition(&mut self.hw, target.hz, self.max_hz, &self.meter);
         // Commit under the same short lock as quarantine, after all I/O.
         let mut activity = self.meter.activity.lock();
         if activity.quarantined {
@@ -255,7 +422,7 @@ impl<H: Hardware> Governor<H> {
         hz: u32,
         spawn: impl FnOnce(GovernorWorker) -> Result<(), Error>,
     ) -> Result<u32, Error> {
-        let target = Point::for_rate(hz)?;
+        let target = Point::for_rate_within(hz, self.max_hz)?;
         self.meter.check_online()?;
         // The controller is exclusively borrowed until commit. A new task
         // cannot sample an incomplete policy. Allocation/publication failure
@@ -271,6 +438,12 @@ impl<H: Hardware> Governor<H> {
             self.worker = registration;
         }
         self.switch(target, new_worker)?;
+        if target.hz > IDLE.hz {
+            self.active = target;
+            // Give an explicitly raised ceiling a fresh idle-downshift grace
+            // period without disturbing the active sample window or busy time.
+            self.quiet = 0;
+        }
         Ok(hz)
     }
 
@@ -302,7 +475,7 @@ impl<H: Hardware> Governor<H> {
             (self.quiet >= 3).then_some(IDLE)
         } else {
             self.quiet = 0;
-            (peak.saturating_mul(10) >= elapsed).then_some(ACTIVE)
+            (peak.saturating_mul(10) >= elapsed).then_some(self.active)
         };
         if let Some(point) = target
             && point != self.point
@@ -354,7 +527,7 @@ mod tests {
     }
 
     impl Hardware for Sequence {
-        fn read(&mut self) -> Result<Point, Error> {
+        fn read(&mut self) -> Result<State, Error> {
             if let Some(Fault::ReadFailures(left)) = &mut self.fault
                 && *left != 0
             {
@@ -369,11 +542,19 @@ mod tests {
             {
                 meter.quarantine();
             }
-            Ok(self.at)
+            Ok(State {
+                hz: self.at.hz,
+                uv: self.at.uv,
+                read_margin: 2,
+            })
         }
 
         fn set_voltage(&mut self, uv: u32) -> Result<(), Error> {
             self.write(Point { uv, ..self.at })
+        }
+
+        fn set_read_margin(&mut self, _read_margin: u32) -> Result<(), Error> {
+            unreachable!("Sequence only tests read-margin-invariant 700/800 MHz OPPs")
         }
 
         fn set_rate(&mut self, hz: u32) -> Result<(), Error> {
@@ -386,13 +567,13 @@ mod tests {
         let mut control = governor();
         control.hw.fault = Some(Fault::ReadFailures(2));
         assert_eq!(
-            transition(&mut control.hw, IDLE.hz, &control.meter),
+            transition(&mut control.hw, IDLE.hz, PEAK.hz, &control.meter),
             Err(Error::PowerRead)
         );
         assert!(control.hw.writes.is_empty());
         control.hw.fault = Some(Fault::ReadFailures(1));
         assert_eq!(
-            transition(&mut control.hw, IDLE.hz, &control.meter),
+            transition(&mut control.hw, IDLE.hz, PEAK.hz, &control.meter),
             Ok(IDLE)
         );
         assert_eq!(control.hw.writes.len(), 2);
@@ -413,23 +594,23 @@ mod tests {
                 fault: None,
             };
             assert_eq!(
-                transition(&mut seq, 750_000_000, &meter),
+                transition(&mut seq, 750_000_000, PEAK.hz, &meter),
                 Err(Error::InvalidData)
             );
             assert!(seq.writes.is_empty());
-            assert_eq!(transition(&mut seq, to.hz, &meter), Ok(to));
+            assert_eq!(transition(&mut seq, to.hz, PEAK.hz, &meter), Ok(to));
             assert_eq!(seq.writes, [mid, to]);
             seq.stale = true;
             seq.writes.clear();
             assert_eq!(
-                transition(&mut seq, from.hz, &meter),
+                transition(&mut seq, from.hz, PEAK.hz, &meter),
                 Err(Error::InvalidData)
             );
             assert_eq!(seq.writes, [mid]);
             seq.at = mid;
             seq.stale = false;
             seq.writes.clear();
-            assert_eq!(transition(&mut seq, from.hz, &meter), Ok(from));
+            assert_eq!(transition(&mut seq, from.hz, PEAK.hz, &meter), Ok(from));
             assert_eq!(seq.writes, [from]);
         }
     }
@@ -769,5 +950,479 @@ mod tests {
             control.request(IDLE.hz, |_| panic!("terminal device")),
             Err(Error::Quarantined)
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum StepFault {
+        WriteFailAt(usize),
+        ReadFailAt(usize, Error),
+        StaleWriteAt(usize),
+    }
+
+    struct RailAndMarginHw {
+        at: State,
+        events: Vec<&'static str>,
+        writes: usize,
+        fault: Option<StepFault>,
+    }
+
+    impl RailAndMarginHw {
+        fn new(at: Point) -> Self {
+            Self::from_state(at.state())
+        }
+
+        fn from_state(at: State) -> Self {
+            Self {
+                at,
+                events: Vec::new(),
+                writes: 0,
+                fault: None,
+            }
+        }
+
+        fn required_uv(hz: u32) -> u32 {
+            if hz == INTERMEDIATE_HZ {
+                725_000
+            } else {
+                OPPS.into_iter()
+                    .find(|opp| opp.hz == hz)
+                    .expect("qualified rate")
+                    .uv
+            }
+        }
+
+        fn begin_write(&mut self) -> Result<bool, Error> {
+            self.writes += 1;
+            match self.fault {
+                Some(StepFault::WriteFailAt(n)) if self.writes == n => Err(Error::InvalidData),
+                Some(StepFault::StaleWriteAt(n)) if self.writes == n => Ok(false),
+                _ => Ok(true),
+            }
+        }
+    }
+
+    impl Hardware for RailAndMarginHw {
+        fn read(&mut self) -> Result<State, Error> {
+            if let Some(StepFault::ReadFailAt(n, err)) = self.fault
+                && self.writes == n
+            {
+                return Err(err);
+            }
+            Ok(self.at)
+        }
+
+        fn set_voltage(&mut self, uv: u32) -> Result<(), Error> {
+            assert!(
+                OPPS.into_iter().any(|opp| opp.uv == uv),
+                "unqualified rail voltage {uv}"
+            );
+            assert!(
+                uv >= Self::required_uv(self.at.hz),
+                "under-volted clock {} Hz on {uv} uV",
+                self.at.hz
+            );
+            if uv < SRAM_RM1_MIN_UV {
+                assert_eq!(
+                    self.at.read_margin, 2,
+                    "cannot lower rail to {uv} uV while SRAM read margin is {}",
+                    self.at.read_margin
+                );
+            }
+            let event = if uv > self.at.uv {
+                "volt_up"
+            } else {
+                "volt_down"
+            };
+            self.events.push(event);
+            if self.begin_write()? {
+                self.at.uv = uv;
+            }
+            Ok(())
+        }
+
+        fn set_read_margin(&mut self, read_margin: u32) -> Result<(), Error> {
+            assert!(matches!(read_margin, 1 | 2));
+            assert_eq!(
+                self.at.hz, INTERMEDIATE_HZ,
+                "SRAM read margin must only change at {INTERMEDIATE_HZ} Hz, got {} Hz",
+                self.at.hz
+            );
+            assert!(
+                self.at.uv >= SRAM_RM1_MIN_UV,
+                "SRAM read margin must only toggle on >= {SRAM_RM1_MIN_UV} uV rail, got {} uV",
+                self.at.uv
+            );
+            let event = match (self.at.read_margin, read_margin) {
+                (2, 1) => "rm_2_to_1",
+                (1, 2) => "rm_1_to_2",
+                _ => panic!(
+                    "unexpected read-margin write {} -> {read_margin}",
+                    self.at.read_margin
+                ),
+            };
+            self.events.push(event);
+            if self.begin_write()? {
+                self.at.read_margin = read_margin;
+            }
+            Ok(())
+        }
+
+        fn set_rate(&mut self, hz: u32) -> Result<(), Error> {
+            assert!(
+                self.at.uv >= Self::required_uv(hz),
+                "insufficient rail {} uV for {hz} Hz",
+                self.at.uv
+            );
+            if hz == PEAK.hz {
+                assert_eq!(self.at.read_margin, 1, "PEAK requires SRAM read margin 1");
+            }
+            let event = if hz == INTERMEDIATE_HZ {
+                "rate_300m"
+            } else {
+                "rate"
+            };
+            self.events.push(event);
+            if self.begin_write()? {
+                self.at.hz = hz;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn transitions_across_all_qualified_opps_respect_intermediate_threshold_and_margin_order() {
+        let meter = governor().meter;
+        let mut hw = RailAndMarginHw::new(IDLE);
+        for target in [
+            ACTIVE, HIGH, PEAK, HIGH, ACTIVE, IDLE, PEAK, IDLE, HIGH, PEAK, ACTIVE,
+        ] {
+            hw.events.clear();
+            let before = hw.at;
+            assert_eq!(transition(&mut hw, target.hz, PEAK.hz, &meter), Ok(target));
+            assert_eq!(hw.at, target.state());
+            if before.read_margin == 2 && target.read_margin() == 1 {
+                assert_eq!(hw.events, ["rate_300m", "volt_up", "rm_2_to_1", "rate"]);
+            } else if before.read_margin == 1 && target.read_margin() == 2 {
+                assert_eq!(hw.events, ["rate_300m", "rm_1_to_2", "volt_down", "rate"]);
+            } else if target.uv > before.uv {
+                assert_eq!(hw.events, ["volt_up", "rate"]);
+            } else if target.uv < before.uv {
+                assert_eq!(hw.events, ["rate", "volt_down"]);
+            } else {
+                assert!(hw.events.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn mid_transition_faults_across_855mv_boundary_are_observable_and_recoverable() {
+        let transitions = [
+            (IDLE, PEAK),
+            (ACTIVE, PEAK),
+            (HIGH, PEAK),
+            (PEAK, IDLE),
+            (PEAK, ACTIVE),
+            (PEAK, HIGH),
+        ];
+        let faults = [
+            StepFault::WriteFailAt(1),
+            StepFault::WriteFailAt(2),
+            StepFault::WriteFailAt(3),
+            StepFault::WriteFailAt(4),
+            StepFault::ReadFailAt(1, Error::PowerRead),
+            StepFault::ReadFailAt(2, Error::PowerRead),
+            StepFault::ReadFailAt(3, Error::PowerRead),
+            StepFault::ReadFailAt(4, Error::PowerRead),
+            StepFault::StaleWriteAt(1),
+            StepFault::StaleWriteAt(2),
+            StepFault::StaleWriteAt(3),
+            StepFault::StaleWriteAt(4),
+        ];
+        for (from, to) in transitions {
+            for fault in faults {
+                for recovery in OPPS {
+                    let mut hw = RailAndMarginHw::new(from);
+                    hw.fault = Some(fault);
+                    let mut control = Governor::with_max_hz(hw, clock, PEAK.hz);
+                    let mut failed = None;
+                    let result = control.request(to.hz, |token| {
+                        failed = Some(token);
+                        Ok(())
+                    });
+                    assert!(result.is_err(), "expected fault for {from:?} -> {to:?}");
+                    drop(failed);
+                    assert!(matches!(
+                        control.meter.admission_epoch(),
+                        Err(Error::PowerSuspended)
+                    ));
+                    // Verify the exact (300 MHz, 875 mV, rm=2) intermediate states at the
+                    // critical 855 mV boundary fault points are observable and never lock up.
+                    let expected_mid = State {
+                        hz: INTERMEDIATE_HZ,
+                        uv: PEAK.uv,
+                        read_margin: 2,
+                    };
+                    if matches!(
+                        (from.read_margin(), fault),
+                        (2, StepFault::WriteFailAt(3) | StepFault::ReadFailAt(2, _))
+                            | (1, StepFault::WriteFailAt(3) | StepFault::ReadFailAt(2, _))
+                    ) {
+                        assert_eq!(control.hw.at, expected_mid);
+                        control.hw.fault = None;
+                        assert_eq!(control.read(), Ok(expected_mid.point()));
+                    } else {
+                        control.hw.fault = None;
+                        assert!(control.read().is_ok());
+                    }
+
+                    control.hw.writes = 0;
+                    control.hw.events.clear();
+                    let mut worker = None;
+                    assert_eq!(
+                        control.request(recovery.hz, |token| {
+                            worker = Some(token);
+                            Ok(())
+                        }),
+                        Ok(recovery.hz)
+                    );
+                    assert_eq!(control.hw.at, recovery.state());
+                    assert_eq!(control.read(), Ok(recovery));
+                    let epoch = control.meter.admission_epoch().unwrap();
+                    drop(control.meter.begin(3, epoch).unwrap());
+                    control.poll(&worker.unwrap()).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_voltage_sub_peak_states_recover_safely_and_unsafe_states_are_rejected() {
+        let meter = governor().meter;
+        // Safe recoverable intermediate states on the 875 mV rail at <= 900 MHz.
+        for hz in [INTERMEDIATE_HZ, IDLE.hz, ACTIVE.hz, HIGH.hz] {
+            for rm in [1, 2] {
+                for target in OPPS {
+                    let mut hw = RailAndMarginHw::from_state(State {
+                        hz,
+                        uv: PEAK.uv,
+                        read_margin: rm,
+                    });
+                    assert_eq!(transition(&mut hw, target.hz, PEAK.hz, &meter), Ok(target));
+                    assert_eq!(hw.at, target.state());
+                }
+            }
+        }
+
+        // Electrically unsafe or unqualified states must fail closed with zero writes.
+        let unsafe_cases = [
+            (
+                State {
+                    hz: PEAK.hz,
+                    uv: PEAK.uv,
+                    read_margin: 2,
+                },
+                PEAK.hz,
+            ),
+            (
+                State {
+                    hz: PEAK.hz,
+                    uv: HIGH.uv,
+                    read_margin: 1,
+                },
+                PEAK.hz,
+            ),
+            (
+                State {
+                    hz: IDLE.hz,
+                    uv: IDLE.uv,
+                    read_margin: 1,
+                },
+                PEAK.hz,
+            ),
+            (
+                State {
+                    hz: INTERMEDIATE_HZ,
+                    uv: IDLE.uv,
+                    read_margin: 1,
+                },
+                PEAK.hz,
+            ),
+            (
+                State {
+                    hz: ACTIVE.hz,
+                    uv: IDLE.uv,
+                    read_margin: 2,
+                },
+                PEAK.hz,
+            ),
+            (
+                State {
+                    hz: HIGH.hz,
+                    uv: ACTIVE.uv,
+                    read_margin: 2,
+                },
+                PEAK.hz,
+            ),
+            (
+                State {
+                    hz: IDLE.hz,
+                    uv: PEAK.uv,
+                    read_margin: 3,
+                },
+                PEAK.hz,
+            ),
+            (
+                State {
+                    hz: INTERMEDIATE_HZ,
+                    uv: ACTIVE.uv,
+                    read_margin: 2,
+                },
+                ACTIVE.hz,
+            ),
+            (
+                State {
+                    hz: HIGH.hz,
+                    uv: HIGH.uv,
+                    read_margin: 2,
+                },
+                ACTIVE.hz,
+            ),
+        ];
+        for (bad_state, max_hz) in unsafe_cases {
+            let mut hw = RailAndMarginHw::from_state(bad_state);
+            assert_eq!(
+                transition(&mut hw, IDLE.hz, max_hz, &meter),
+                Err(Error::InvalidData),
+                "state {bad_state:?} with max_hz={max_hz} must be rejected"
+            );
+            assert!(hw.events.is_empty());
+            let mut control = Governor::with_max_hz(hw, clock, max_hz);
+            assert_eq!(control.read(), Err(Error::InvalidData));
+        }
+    }
+
+    #[test]
+    fn governor_active_target_resets_quiet_on_explicit_upshift_and_respects_max_hz() {
+        NOW.set(0);
+        let mut control = Governor::with_max_hz(RailAndMarginHw::new(ACTIVE), clock, PEAK.hz);
+        let mut worker = None;
+        assert_eq!(
+            control.request(PEAK.hz, |token| {
+                worker = Some(token);
+                Ok(())
+            }),
+            Ok(PEAK.hz)
+        );
+        let worker = worker.unwrap();
+        // Three idle windows drop to IDLE (700 MHz) and saturate quiet >= 3.
+        for w in 1..=4 {
+            NOW.set(w * WINDOW_NS);
+            control.poll(&worker).unwrap();
+        }
+        assert_eq!(control.read(), Ok(IDLE));
+        assert!(control.quiet >= 3);
+
+        // An explicit upshift after idle saturation resets quiet without moving
+        // previous_ns, so the immediately following poll does not drop back to IDLE.
+        NOW.set(4 * WINDOW_NS + WINDOW_NS / 2);
+        assert_eq!(
+            control.request(HIGH.hz, |_| panic!("duplicate worker")),
+            Ok(HIGH.hz)
+        );
+        assert_eq!(control.read(), Ok(HIGH));
+        assert_eq!(control.quiet, 0);
+        assert_eq!(control.previous_ns, 4 * WINDOW_NS);
+
+        for w in 5..=6 {
+            NOW.set(w * WINDOW_NS);
+            control.poll(&worker).unwrap();
+            assert_eq!(control.read(), Ok(HIGH));
+        }
+        // Only the third quiet window after the explicit request drops to IDLE.
+        NOW.set(7 * WINDOW_NS);
+        control.poll(&worker).unwrap();
+        assert_eq!(control.read(), Ok(IDLE));
+
+        // Sustained load returns to the updated active ceiling (HIGH = 900 MHz).
+        let busy = control.meter.begin(2, 0).unwrap();
+        NOW.set(8 * WINDOW_NS);
+        control.poll(&worker).unwrap();
+        drop(busy);
+        assert_eq!(control.read(), Ok(HIGH));
+
+        // Repeated explicit upshift requests while busy preserve previous_ns and busy_ns.
+        let busy = control.meter.begin(1, 0).unwrap();
+        NOW.set(8 * WINDOW_NS + WINDOW_NS / 2);
+        assert_eq!(
+            control.request(HIGH.hz, |_| panic!("duplicate worker")),
+            Ok(HIGH.hz)
+        );
+        assert_eq!(control.previous_ns, 8 * WINDOW_NS);
+        NOW.set(9 * WINDOW_NS);
+        control.poll(&worker).unwrap();
+        drop(busy);
+        assert_eq!(control.read(), Ok(HIGH));
+        assert_eq!(control.previous_ns, 9 * WINDOW_NS);
+
+        // A failed explicit upshift must not overwrite self.active or clear quiet.
+        for w in 10..=12 {
+            NOW.set(w * WINDOW_NS);
+            control.poll(&worker).unwrap();
+        }
+        assert_eq!(control.read(), Ok(IDLE));
+        let quiet_before = control.quiet;
+        assert!(quiet_before >= 3);
+        control.hw.writes = 0;
+        control.hw.fault = Some(StepFault::WriteFailAt(1));
+        assert_eq!(
+            control.request(PEAK.hz, |_| panic!("duplicate worker")),
+            Err(Error::InvalidData)
+        );
+        assert_eq!(control.active, HIGH);
+        assert_eq!(control.quiet, quiet_before);
+        // Invalid rate while suspended keeps suspension intact.
+        assert_eq!(
+            control.request(750_000_000, |_| panic!("invalid rate")),
+            Err(Error::InvalidData)
+        );
+        assert!(matches!(
+            control.meter.admission_epoch(),
+            Err(Error::PowerSuspended)
+        ));
+
+        // A 2-OPP board (max_hz = 800 MHz) rejects 900/950 MHz with zero writes.
+        let mut capped = Governor::with_max_hz(RailAndMarginHw::new(ACTIVE), clock, ACTIVE.hz);
+        for hz in [HIGH.hz, PEAK.hz] {
+            assert_eq!(
+                capped.request(hz, |_| panic!("must not spawn on rejected rate")),
+                Err(Error::InvalidData)
+            );
+            assert!(capped.hw.events.is_empty());
+        }
+    }
+
+    #[test]
+    fn select_read_margin_validates_table_layout_and_boundaries() {
+        let rk3576_table = [855_000, 1, 765_000, 2, 675_000, 3, 495_000, 4];
+        assert_eq!(select_read_margin(&rk3576_table, 875_000), Some(1));
+        assert_eq!(select_read_margin(&rk3576_table, 855_000), Some(1));
+        assert_eq!(select_read_margin(&rk3576_table, 854_999), Some(2));
+        assert_eq!(select_read_margin(&rk3576_table, 850_000), Some(2));
+        assert_eq!(select_read_margin(&rk3576_table, 800_000), Some(2));
+        assert_eq!(select_read_margin(&rk3576_table, 775_000), Some(2));
+        assert_eq!(select_read_margin(&rk3576_table, 765_000), Some(2));
+        assert_eq!(select_read_margin(&rk3576_table, 764_999), Some(3));
+        assert_eq!(select_read_margin(&rk3576_table, 495_000), Some(4));
+        assert_eq!(select_read_margin(&rk3576_table, 494_999), None);
+
+        // Malformed tables must be rejected even if an earlier entry would match.
+        assert_eq!(select_read_margin(&[], 875_000), None);
+        assert_eq!(select_read_margin(&[855_000], 875_000), None);
+        assert_eq!(select_read_margin(&[855_000, 1, 765_000], 875_000), None);
+        assert_eq!(select_read_margin(&[855_000, 1, 0, 2], 875_000), None);
+        assert_eq!(select_read_margin(&[765_000, 2, 855_000, 1], 875_000), None);
+        assert_eq!(select_read_margin(&[855_000, 1, 855_000, 2], 875_000), None);
+        assert_eq!(select_read_margin(&[855_000, 1, 765_000, 0], 875_000), None);
+        assert_eq!(select_read_margin(&[855_000, 1, 765_000, 5], 875_000), None);
     }
 }
