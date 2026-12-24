@@ -189,6 +189,7 @@ struct GemSyncTarget {
 /// [`GemSyncOp::execute`]. Retaining the [`Arc`] keeps the backing DMA pages and
 /// resource charges alive if a concurrent [`GemPool::destroy`] removes the handle
 /// before cache maintenance completes.
+#[must_use = "prepared GEM cache maintenance does not run until execute() is called"]
 pub struct GemSyncOp {
     target: Option<GemSyncTarget>,
 }
@@ -320,8 +321,17 @@ impl GemPool {
     }
 
     fn next_handle(&mut self) -> u32 {
-        let handle = self.handle_counter;
-        self.handle_counter = self.handle_counter.wrapping_add(1);
+        for _ in 0..=u32::MAX {
+            let handle = self.handle_counter;
+            self.handle_counter = handle.wrapping_add(1);
+            if handle != 0 && !self.pool.contains_key(&handle) {
+                return handle;
+            }
+        }
+        // Unreachable without 2^32 - 1 live handles; keep signature infallible
+        // while `insert_buffer` maintains `cpu_ranges` consistency on overwrite.
+        let handle = self.handle_counter.max(1);
+        self.handle_counter = handle.wrapping_add(1);
         handle
     }
 
@@ -467,6 +477,7 @@ impl GemPool {
         if self.max_buffer_size == 0 {
             return Err(RknpuError::InvalidHandle);
         }
+        let mut range_err = None;
         for (&(base, handle), &size) in self.cpu_ranges.range(..=(args.obj_addr, u32::MAX)).rev() {
             let address_offset = args.obj_addr - base;
             if address_offset >= self.max_buffer_size as u64 {
@@ -475,11 +486,18 @@ impl GemPool {
             if base.checked_add(size as u64).is_none() || address_offset >= size as u64 {
                 continue;
             }
-            if let Some(buffer) = self.pool.get(&handle) {
-                return prepare_sync_buffer(buffer, args);
+            let Some(buffer) = self.pool.get(&handle) else {
+                continue;
+            };
+            match prepare_sync_buffer(buffer, args) {
+                Ok(op) => return Ok(op),
+                Err(RknpuError::InvalidParameter) => {
+                    range_err = Some(RknpuError::InvalidParameter);
+                }
+                Err(_) => {}
             }
         }
-        Err(RknpuError::InvalidHandle)
+        Err(range_err.unwrap_or(RknpuError::InvalidHandle))
     }
 
     pub fn sync(&mut self, args: &mut RknpuMemSync) -> Result<(), RknpuError> {
@@ -932,6 +950,9 @@ mod tests {
                 ..Default::default()
             };
             pool.create(&owner, &mut create_args).unwrap();
+            let info = pool.get_buffer_info(create_args.handle).unwrap();
+            assert_eq!(create_args.sram_size as usize, info.size);
+            assert_eq!(create_args.obj_addr as usize, info.obj_addr);
             let base = create_args.obj_addr;
 
             // Interior obj_addr + non-zero offset + explicit size via handle.
@@ -1216,5 +1237,117 @@ mod tests {
         assert_eq!(op.live_bytes.load(Ordering::SeqCst), 0);
         // Quota is immediately available once the in-flight sync drops.
         pool.create(&owner, &mut second).unwrap();
+    }
+
+    #[test]
+    fn prepare_sync_resolves_enclosing_and_same_base_overlapping_ranges() {
+        let (mut pool, _op) = noncoherent_sync_pool(16 * 4096, 8);
+        let retainer: Arc<dyn Any + Send + Sync> = Arc::new(());
+
+        // Case A: enclosing outer buffer + smaller inner sub-range.
+        let outer = pool.import(0x5000_0000, 0x3000_0000, 0x8000, 0, retainer.clone());
+        let _inner = pool.import(0x5000_2000, 0x3000_2000, 0x1000, 0, retainer.clone());
+        let span_exceeds_inner = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: 0x3000_2000,
+            offset: 0,
+            size: 0x2000,
+        };
+        // Explicit handle on outer succeeds; address lookup must match outer too.
+        pool.prepare_sync_handle(outer, &span_exceeds_inner)
+            .unwrap()
+            .execute();
+        pool.prepare_sync(&span_exceeds_inner).unwrap().execute();
+
+        // Zero-length remainder with offset past inner but inside outer must match outer.
+        let offset_exceeds_inner = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: 0x3000_2000,
+            offset: 0x1001,
+            size: 0,
+        };
+        pool.prepare_sync_handle(outer, &offset_exceeds_inner)
+            .unwrap()
+            .execute();
+        pool.prepare_sync(&offset_exceeds_inner).unwrap().execute();
+
+        // Span exceeding both inner and outer must still return InvalidParameter (not InvalidHandle).
+        let exceeds_both = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: 0x3000_2000,
+            offset: 0,
+            size: 0x7000,
+        };
+        assert_eq!(
+            pool.prepare_sync(&exceeds_both).err(),
+            Some(RknpuError::InvalidParameter)
+        );
+
+        // Case B: same base address with a smaller handle imported later (higher handle ID).
+        let full = pool.import(0x4000_0000, 0x2000_0000, 0x4000, 0, retainer.clone());
+        let _head = pool.import(0x4000_0000, 0x2000_0000, 0x1000, 0, retainer);
+        let full_span = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: 0x2000_0000,
+            offset: 0,
+            size: 0x2000,
+        };
+        pool.prepare_sync_handle(full, &full_span)
+            .unwrap()
+            .execute();
+        pool.prepare_sync(&full_span).unwrap().execute();
+    }
+
+    #[test]
+    fn next_handle_wraparound_skips_zero_and_live_handles_and_overwrite_recomputes_max() {
+        let (mut pool, _op) = noncoherent_sync_pool(16 * 4096, 8);
+        let retainer: Arc<dyn Any + Send + Sync> = Arc::new(());
+
+        let first = pool.import(0x1000_0000, 0x1000_0000, 0x8000, 0, retainer.clone());
+        assert_eq!(first, 1);
+        pool.handle_counter = u32::MAX;
+        let max_h = pool.import(0x2000_0000, 0x2000_0000, 0x2000, 0, retainer.clone());
+        assert_eq!(max_h, u32::MAX);
+        // Next handle must skip reserved handle 0 and occupied handle 1.
+        let wrapped = pool.import(0x3000_0000, 0x3000_0000, 0x1000, 0, retainer.clone());
+        assert_eq!(wrapped, 2);
+        assert!(pool.get_buffer_info(first).is_some());
+
+        // Direct insert_buffer overwrite of the max-sized entry must clean old cpu_ranges
+        // and shrink max_buffer_size accurately.
+        pool.insert_buffer(
+            first,
+            GemBuffer::Imported(ImportedBuffer {
+                obj_addr: 0x4000_0000,
+                dma_addr: 0x4000_0000,
+                size: 0x1000,
+                flags: 0,
+                retainer,
+            }),
+        );
+        assert_eq!(pool.max_buffer_size, 0x2000);
+        let old_range = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: 0x1000_0000,
+            offset: 0,
+            size: 0x100,
+        };
+        assert_eq!(
+            pool.prepare_sync(&old_range).err(),
+            Some(RknpuError::InvalidHandle)
+        );
+        let new_range = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: 0x4000_0000,
+            offset: 0,
+            size: 0x100,
+        };
+        pool.prepare_sync(&new_range).unwrap().execute();
     }
 }

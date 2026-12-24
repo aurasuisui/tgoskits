@@ -2797,4 +2797,120 @@ mod tests {
         assert_eq!(op.flush_calls.load(Ordering::SeqCst), 0);
         assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), 0);
     }
+
+    #[test]
+    fn quarantine_during_inflight_mem_sync_pins_backing_and_blocks_destroy() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let (rt, _pages, op) = build_noncoherent_sync_runtime(Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .expect("test controller must release in-flight sync");
+        })));
+
+        let owner = GemOwner::default();
+        let mut buf = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        rt.gem.lock().create(&owner, &mut buf).unwrap();
+
+        let rt_worker = rt.clone();
+        let worker = thread::spawn(move || {
+            let mut sync = RknpuMemSync {
+                flags: 1,
+                reserved: 0,
+                obj_addr: buf.obj_addr,
+                offset: 0,
+                size: 4096,
+            };
+            rt_worker.mem_sync_handle(buf.handle, &mut sync)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must enter DmaOp::flush");
+        assert!(rt.gem.try_lock().is_some());
+
+        // Quarantine while sync is already executing outside the GEM lock.
+        rt.quarantine();
+        assert_eq!(rt.destroy_gem(buf.handle), Err(Error::Quarantined));
+        let mut blocked = RknpuMemSync {
+            flags: 3,
+            reserved: 0,
+            obj_addr: buf.obj_addr,
+            offset: 0,
+            size: 4096,
+        };
+        assert_eq!(
+            rt.mem_sync_handle(buf.handle, &mut blocked),
+            Err(Error::Quarantined)
+        );
+        assert_eq!(rt.mem_sync(&mut blocked), Err(Error::Quarantined));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(()));
+        // Because quarantine kept the handle in GemPool, dropping GemSyncOp must
+        // not deallocate DMA backing while hardware may still reference it.
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(op.dealloc_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(op.live_bytes.load(Ordering::SeqCst), 4096);
+    }
+
+    #[test]
+    fn mem_destroy_between_flush_and_invalidate_keeps_backing_alive_for_both_ops() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let call_idx = StdArc::new(core::sync::atomic::AtomicUsize::new(0));
+        let call_idx_hook = call_idx.clone();
+        let (rt, _pages, op) = build_noncoherent_sync_runtime(Some(Box::new(move || {
+            if call_idx_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = entered_tx.send(());
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("test controller must release flush phase");
+            }
+        })));
+
+        let owner = GemOwner::default();
+        let mut buf = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        rt.gem.lock().create(&owner, &mut buf).unwrap();
+
+        let rt_worker = rt.clone();
+        let worker = thread::spawn(move || {
+            let mut sync = RknpuMemSync {
+                flags: 3, // TO_DEVICE | FROM_DEVICE
+                reserved: 0,
+                obj_addr: buf.obj_addr,
+                offset: 0,
+                size: 4096,
+            };
+            rt_worker.mem_sync_handle(buf.handle, &mut sync)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must enter flush before invalidate");
+        assert_eq!(rt.destroy_gem(buf.handle), Ok(()));
+        assert_eq!(op.dealloc_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(op.live_bytes.load(Ordering::SeqCst), 4096);
+
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(()));
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(op.dealloc_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(op.live_bytes.load(Ordering::SeqCst), 0);
+    }
 }
