@@ -1,31 +1,43 @@
-use alloc::{format, vec::Vec};
+use alloc::format;
+#[cfg(target_arch = "aarch64")]
+use alloc::vec::Vec;
+#[cfg(target_arch = "aarch64")]
 use core::time::Duration;
 
+#[cfg(target_arch = "aarch64")]
 use axklib::{mmio::ioremap_raw, time::busy_wait};
+#[cfg(target_arch = "aarch64")]
 use log::{info, warn};
+#[cfg(target_arch = "aarch64")]
 use mmio_api::{MmioAddr, MmioRaw};
+#[cfg(target_arch = "aarch64")]
+use rdrive::probe::fdt::{
+    ClockLine, Phandle, child_nodes, clock_lines, clock_lines_from_property, reset_lines,
+};
 use rdrive::probe::{
     OnProbeError,
-    fdt::{
-        ClockLine, Fdt, NodeType, Phandle, child_nodes, clock_lines, clock_lines_from_property,
-        reset_lines,
-    },
+    fdt::{Fdt, NodeType},
 };
 
+use super::power::{IDLE, INTERMEDIATE_HZ, Point, select_read_margin};
+#[cfg(target_arch = "aarch64")]
 use super::{
     Error, NPU_SUPPLY,
-    power::{
-        ACTIVE, Governor, Hardware, IDLE, INTERMEDIATE_HZ, OPPS, PEAK, Point, State,
-        select_read_margin,
-    },
+    power::{ACTIVE, Governor, Hardware, OPPS, PEAK, State},
 };
+#[cfg(target_arch = "aarch64")]
 use crate::soc::rockchip::polled_i2c::Rk3xI2c;
 
+#[cfg(target_arch = "aarch64")]
 const FIXED_HZ: u64 = 800_000_000;
+#[cfg(target_arch = "aarch64")]
 const BOOT_HZ: u64 = 198_000_000;
+#[cfg(target_arch = "aarch64")]
 const PCLK_NPUTOP_ROOT: u32 = 239;
+#[cfg(target_arch = "aarch64")]
 const NPU_GRF_RM_REGS: [(usize, u32); 3] = [(0x08, 0x1c), (0x0c, 0x3c), (0x10, 0x1c)];
 
+#[cfg(target_arch = "aarch64")]
 pub(super) fn configure_fixed_rate(
     npu: NodeType<'_>,
     clock: &ClockLine,
@@ -73,6 +85,7 @@ pub(super) fn configure_fixed_rate(
     Ok(None)
 }
 
+#[cfg(target_arch = "aarch64")]
 fn prepare_working_point(
     fdt: &Fdt,
     npu: NodeType<'_>,
@@ -159,13 +172,12 @@ fn prepare_working_point(
         "ROCK 4D NPU OTP specification {specification:#04x}, bin {bin}, SRAM read margin \
          {read_margin}"
     );
-    let power = if specification == 1
+    let qualified = specification == 1
         && bin == 0
         && read_margin == 2
         && actual == ACTIVE.uv
-        && boot_uv <= IDLE.uv
-        && supports_opps(table, rail, calibration, &margin_cells, &OPPS)
-    {
+        && boot_uv <= IDLE.uv;
+    let power = if qualified && supports_opps(fdt, table, rail, calibration, &margin_cells, &OPPS) {
         info!("rknpu qualified OPPs 700/775, 800/800, 900/850, 950 MHz/875 mV");
         Some(Governor::with_max_hz(
             Board {
@@ -177,12 +189,15 @@ fn prepare_working_point(
             axklib::time::monotonic_nanos,
             PEAK.hz,
         ))
-    } else if specification == 1
-        && bin == 0
-        && read_margin == 2
-        && actual == ACTIVE.uv
-        && boot_uv <= IDLE.uv
-        && supports_opps(table, rail, calibration, &margin_cells, &[IDLE, ACTIVE])
+    } else if qualified
+        && supports_opps(
+            fdt,
+            table,
+            rail,
+            calibration,
+            &margin_cells,
+            &[IDLE, ACTIVE],
+        )
     {
         info!("rknpu qualified OPPs 700 MHz/775 mV and 800 MHz/800 mV");
         Some(Governor::with_max_hz(
@@ -201,6 +216,7 @@ fn prepare_working_point(
     Ok((actual, power))
 }
 
+#[cfg(target_arch = "aarch64")]
 fn enable_read_margin_clock(table: NodeType<'_>) -> Result<(), OnProbeError> {
     let id = rdif_clk::ClockId::from(PCLK_NPUTOP_ROOT as usize);
     clock_lines_from_property(table, "rockchip,opp-clocks")?
@@ -210,6 +226,7 @@ fn enable_read_margin_clock(table: NodeType<'_>) -> Result<(), OnProbeError> {
         .enable()
 }
 
+#[cfg(target_arch = "aarch64")]
 fn set_rail_voltage(
     fdt: &Fdt,
     rail: NodeType<'_>,
@@ -332,6 +349,7 @@ fn calibrated_voltage(hz: u64, base: u32, maximum: u32, data: [u8; 6]) -> u32 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 fn read_otp_cell<const SIZE: usize>(
     otp: &MmioRaw,
     cell: NodeType<'_>,
@@ -378,6 +396,7 @@ fn read_otp_cell<const SIZE: usize>(
     Ok(value)
 }
 
+#[cfg(target_arch = "aarch64")]
 fn otp_cell<'a>(
     fdt: &'a Fdt,
     table: NodeType<'_>,
@@ -396,6 +415,7 @@ fn otp_cell<'a>(
         .ok_or_else(|| OnProbeError::other(format!("NPU OTP cell {name} reference missing")))
 }
 
+#[cfg(target_arch = "aarch64")]
 fn compatible(node: NodeType<'_>, name: &str) -> bool {
     node.as_node().compatibles().any(|value| value == name)
 }
@@ -407,6 +427,7 @@ fn property_u32(node: NodeType<'_>, name: &str) -> Result<u32, OnProbeError> {
         .ok_or_else(|| OnProbeError::other(format!("{} has no valid {name}", node.name())))
 }
 
+#[cfg(target_arch = "aarch64")]
 fn referenced<'a>(
     fdt: &'a Fdt,
     node: NodeType<'_>,
@@ -418,6 +439,7 @@ fn referenced<'a>(
         })
 }
 
+#[cfg(target_arch = "aarch64")]
 fn mmio(node: NodeType<'_>, minimum: u64) -> Result<MmioRaw, OnProbeError> {
     let reg = node
         .regs()
@@ -431,23 +453,32 @@ fn mmio(node: NodeType<'_>, minimum: u64) -> Result<MmioRaw, OnProbeError> {
         .map_err(|error| OnProbeError::other(format!("{} MMIO mapping: {error:?}", node.name())))
 }
 
+#[cfg(target_arch = "aarch64")]
 const ADDRESS: u8 = 0x23;
+#[cfg(target_arch = "aarch64")]
 const RK806_POWER_EN0: u8 = 0x00;
+#[cfg(target_arch = "aarch64")]
 const RK806_BUCK2_ON_VSEL: u8 = 0x1b;
+#[cfg(target_arch = "aarch64")]
 const RK806_BUCK2_CONTROL: u8 = 0x64;
+#[cfg(target_arch = "aarch64")]
 const STEP_UV: u32 = 6_250;
+#[cfg(target_arch = "aarch64")]
 const BASE_UV: u32 = 500_000;
 
 // This control endpoint owns the shared RK806 rail and I2C1. The NPU
 // submission endpoint shares only the short-lived per-core load meter.
+#[cfg(target_arch = "aarch64")]
 pub(super) type Power = Governor<Board>;
 
+#[cfg(target_arch = "aarch64")]
 impl rdrive::DriverGeneric for Power {
     fn name(&self) -> &str {
         "rock4d-npu-power"
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 pub(super) struct Board {
     clock: ClockLine,
     i2c: Rk3xI2c,
@@ -455,6 +486,7 @@ pub(super) struct Board {
     max_hz: u32,
 }
 
+#[cfg(target_arch = "aarch64")]
 impl Board {
     fn read_reg(&mut self, reg: u8) -> Result<u8, Error> {
         let mut byte = [0];
@@ -476,6 +508,7 @@ impl Board {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 impl Hardware for Board {
     fn read(&mut self) -> Result<State, Error> {
         if self.read_reg(RK806_POWER_EN0)? & 2 == 0
@@ -485,6 +518,9 @@ impl Hardware for Board {
         }
         let read_margin = self.read_margin()?;
         let selector = self.read_reg(RK806_BUCK2_ON_VSEL)?;
+        if selector > 159 {
+            return Err(Error::InvalidData);
+        }
         let hz = self.clock.rate().map_err(|_| Error::InvalidData)?;
         Ok(State {
             hz: u32::try_from(hz).map_err(|_| Error::InvalidData)?,
@@ -539,39 +575,44 @@ impl Hardware for Board {
     }
 }
 
-fn find_bin0_opp<'a>(table: NodeType<'a>, hz: u32) -> Option<NodeType<'a>> {
-    let mut matches = child_nodes(table).into_iter().filter(|node| {
-        node.as_node()
-            .get_property("opp-hz")
-            .and_then(|prop| prop.get_u64())
-            == Some(u64::from(hz))
-            && node
-                .as_node()
-                .get_property("opp-supported-hw")
-                .and_then(|prop| prop.get_u32_iter().next())
-                .is_some_and(|mask| mask & 1 != 0)
-    });
+fn find_bin0_opp<'a>(fdt: &'a Fdt, table: NodeType<'_>, hz: u32) -> Option<&'a fdt_edit::Node> {
+    let mut matches = table
+        .as_node()
+        .children()
+        .iter()
+        .filter_map(|&id| fdt.node(id))
+        .filter(|node| {
+            node.get_property("opp-hz").and_then(|prop| prop.get_u64()) == Some(u64::from(hz))
+                && node
+                    .get_property("opp-supported-hw")
+                    .and_then(|prop| prop.get_u32_iter().next())
+                    .is_some_and(|mask| mask & 1 != 0)
+        });
     let opp = matches.next()?;
     if matches.next().is_some() {
         return None;
     }
-    let hw = opp.as_node().get_property("opp-supported-hw")?;
+    let hw = opp.get_property("opp-supported-hw")?;
     let mut cells = hw.get_u32_iter();
-    if cells.next().is_some_and(|value| value & 1 != 0) && cells.next() == Some(0xffff) {
-        Some(opp)
-    } else {
-        None
+    match (cells.next(), cells.next(), cells.next()) {
+        (Some(bin_mask), Some(0xffff), None) if bin_mask & 1 != 0 => Some(opp),
+        _ => None,
     }
 }
 
-fn supports_intermediate_opp(table: NodeType<'_>, calibration: [u8; 6], opps: &[Point]) -> bool {
+fn supports_intermediate_opp(
+    fdt: &Fdt,
+    table: NodeType<'_>,
+    calibration: [u8; 6],
+    opps: &[Point],
+) -> bool {
     let Ok(threshold_khz) = property_u32(table, "intermediate-threshold-freq") else {
         return false;
     };
     if u64::from(threshold_khz).checked_mul(1000) != Some(u64::from(INTERMEDIATE_HZ)) {
         return false;
     }
-    let Some(opp) = find_bin0_opp(table, INTERMEDIATE_HZ) else {
+    let Some(opp) = find_bin0_opp(fdt, table, INTERMEDIATE_HZ) else {
         return false;
     };
     for grade in 0..=16 {
@@ -580,16 +621,21 @@ fn supports_intermediate_opp(table: NodeType<'_>, calibration: [u8; 6], opps: &[
         } else {
             format!("opp-microvolt-L{}", grade - 1)
         };
-        let Some(prop) = opp.as_node().get_property(&key) else {
+        let Some(prop) = opp.get_property(&key) else {
             if grade == 0 {
                 return false;
             }
             continue;
         };
         let mut cells = prop.get_u32_iter();
-        let (Some(base), Some(lo), Some(hi)) = (cells.next(), cells.next(), cells.next()) else {
+        let (Some(base), Some(lo), Some(hi), None) =
+            (cells.next(), cells.next(), cells.next(), cells.next())
+        else {
             return false;
         };
+        if lo > base || base > hi {
+            return false;
+        }
         let calibrated = calibrated_voltage(u64::from(INTERMEDIATE_HZ), base, hi, calibration);
         if calibrated > IDLE.uv
             || !opps
@@ -608,6 +654,7 @@ fn supports_intermediate_opp(table: NodeType<'_>, calibration: [u8; 6], opps: &[
 // DT intermediate threshold and its 300 MHz OPP. An unqualified board stays on
 // its original fixed-rate path.
 fn supports_opps(
+    fdt: &Fdt,
     table: NodeType<'_>,
     rail: NodeType<'_>,
     calibration: [u8; 6],
@@ -626,14 +673,14 @@ fn supports_opps(
     let needs_margin_switch = opps
         .iter()
         .any(|point| point.read_margin() != IDLE.read_margin());
-    if needs_margin_switch && !supports_intermediate_opp(table, calibration, opps) {
+    if needs_margin_switch && !supports_intermediate_opp(fdt, table, calibration, opps) {
         return false;
     }
     opps.iter().copied().all(|point| {
         if !(minimum.max(cold)..=maximum).contains(&point.uv) {
             return false;
         }
-        let Some(opp) = find_bin0_opp(table, point.hz) else {
+        let Some(opp) = find_bin0_opp(fdt, table, point.hz) else {
             return false;
         };
         let mut conservative = 0;
@@ -643,18 +690,19 @@ fn supports_opps(
             } else {
                 format!("opp-microvolt-L{}", grade - 1)
             };
-            let Some(prop) = opp.as_node().get_property(&key) else {
+            let Some(prop) = opp.get_property(&key) else {
                 if grade == 0 {
                     return false;
                 }
                 continue;
             };
             let mut cells = prop.get_u32_iter();
-            let (Some(base), Some(lo), Some(hi)) = (cells.next(), cells.next(), cells.next())
+            let (Some(base), Some(lo), Some(hi), None) =
+                (cells.next(), cells.next(), cells.next(), cells.next())
             else {
                 return false;
             };
-            if !(lo..=hi).contains(&point.uv) || base > point.uv {
+            if lo > base || base > hi || !(lo..=hi).contains(&point.uv) || base > point.uv {
                 return false;
             }
             conservative = conservative.max(calibrated_voltage(
@@ -667,4 +715,266 @@ fn supports_opps(
         conservative == point.uv
             && select_read_margin(margin_cells, point.uv) == Some(point.read_margin())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use rdrive::probe::fdt::Fdt;
+
+    use super::{
+        super::power::{ACTIVE, IDLE, INTERMEDIATE_HZ, OPPS},
+        find_bin0_opp, supports_intermediate_opp, supports_opps,
+    };
+
+    const ROCK4D_DTB: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../os/StarryOS/configs/board/rock-4d.dtb"
+    ));
+    const TABLE_PATH: &str = "/npu-opp-table";
+    const RAIL_PATH: &str = "/i2c@2ac40000/pmic@23/regulators/DCDC_REG2";
+    const OPP_300M_PATH: &str = "/npu-opp-table/opp-300000000";
+
+    fn margin_cells(fdt: &Fdt) -> Vec<u32> {
+        fdt.get_by_path(TABLE_PATH)
+            .unwrap()
+            .as_node()
+            .get_property("volt-mem-read-margin")
+            .unwrap()
+            .get_u32_iter()
+            .collect()
+    }
+
+    fn calibration(min_mhz: u16, max_mhz: u16, delta_mv: u8) -> [u8; 6] {
+        let lo = min_mhz.to_le_bytes();
+        let hi = max_mhz.to_le_bytes();
+        [lo[0], lo[1], hi[0], hi[1], delta_mv, 0]
+    }
+
+    #[test]
+    fn rock4d_dtb_qualifies_all_four_opps_and_enforces_calibration_bounds() {
+        let fdt = Fdt::from_bytes(ROCK4D_DTB).unwrap();
+        let table = fdt.get_by_path(TABLE_PATH).unwrap();
+        let rail = fdt.get_by_path(RAIL_PATH).unwrap();
+        let margins = margin_cells(&fdt);
+
+        assert!(supports_intermediate_opp(&fdt, table, [0; 6], &OPPS));
+        assert!(supports_opps(&fdt, table, rail, [0; 6], &margins, &OPPS));
+        assert!(supports_opps(
+            &fdt,
+            table,
+            rail,
+            [0; 6],
+            &margins,
+            &[IDLE, ACTIVE]
+        ));
+
+        // +50 mV at 300..=600 MHz keeps 300 MHz at 775 mV (<= IDLE.uv).
+        let cal_ok = calibration(300, 600, 50);
+        assert!(supports_opps(&fdt, table, rail, cal_ok, &margins, &OPPS));
+
+        // +55 mV at 300..=600 MHz pushes 300 MHz to 780 mV (> IDLE.uv),
+        // rejecting 4-OPP while allowing fallback to the 2-OPP pair.
+        let cal_300m_over = calibration(300, 600, 55);
+        assert!(!supports_opps(
+            &fdt,
+            table,
+            rail,
+            cal_300m_over,
+            &margins,
+            &OPPS
+        ));
+        assert!(supports_opps(
+            &fdt,
+            table,
+            rail,
+            cal_300m_over,
+            &margins,
+            &[IDLE, ACTIVE]
+        ));
+
+        // Calibration raising 700/800 MHz above their static targets fails closed.
+        let cal_700m_over = calibration(700, 950, 25);
+        assert!(!supports_opps(
+            &fdt,
+            table,
+            rail,
+            cal_700m_over,
+            &margins,
+            &OPPS
+        ));
+        assert!(!supports_opps(
+            &fdt,
+            table,
+            rail,
+            cal_700m_over,
+            &margins,
+            &[IDLE, ACTIVE]
+        ));
+    }
+
+    #[test]
+    fn rock4d_dtb_missing_or_malformed_intermediate_opp_falls_back_to_two_opps() {
+        // Missing intermediate-threshold-freq rejects 4-OPP, preserves 2-OPP.
+        let mut fdt = Fdt::from_bytes(ROCK4D_DTB).unwrap();
+        let table_id = fdt.get_by_path(TABLE_PATH).unwrap().id();
+        fdt.node_mut(table_id)
+            .unwrap()
+            .remove_property("intermediate-threshold-freq");
+        let margins = margin_cells(&fdt);
+        assert!(!supports_opps(
+            &fdt,
+            fdt.get_by_path(TABLE_PATH).unwrap(),
+            fdt.get_by_path(RAIL_PATH).unwrap(),
+            [0; 6],
+            &margins,
+            &OPPS
+        ));
+        assert!(supports_opps(
+            &fdt,
+            fdt.get_by_path(TABLE_PATH).unwrap(),
+            fdt.get_by_path(RAIL_PATH).unwrap(),
+            [0; 6],
+            &margins,
+            &[IDLE, ACTIVE]
+        ));
+
+        // Wrong intermediate-threshold-freq (400 MHz != 300 MHz) rejects 4-OPP.
+        let mut fdt = Fdt::from_bytes(ROCK4D_DTB).unwrap();
+        let table_id = fdt.get_by_path(TABLE_PATH).unwrap().id();
+        fdt.node_mut(table_id)
+            .unwrap()
+            .get_property_mut("intermediate-threshold-freq")
+            .unwrap()
+            .set_u32_ls(&[400_000]);
+        assert!(!supports_opps(
+            &fdt,
+            fdt.get_by_path(TABLE_PATH).unwrap(),
+            fdt.get_by_path(RAIL_PATH).unwrap(),
+            [0; 6],
+            &margins,
+            &OPPS
+        ));
+
+        // Malformed opp-300000000 microvolt tuples (base > hi, lo > base, extra cell,
+        // hi < PEAK.uv) must all fail closed even when calibration matches 300 MHz.
+        let bad_tuples: &[&[u32]] = &[
+            &[900_000, 725_000, 875_000],
+            &[725_000, 750_000, 875_000],
+            &[725_000, 725_000, 875_000, 0],
+            &[725_000, 725_000, 850_000],
+        ];
+        for tuple in bad_tuples {
+            let mut fdt = Fdt::from_bytes(ROCK4D_DTB).unwrap();
+            let opp_id = fdt.get_by_path(OPP_300M_PATH).unwrap().id();
+            fdt.node_mut(opp_id)
+                .unwrap()
+                .get_property_mut("opp-microvolt")
+                .unwrap()
+                .set_u32_ls(tuple);
+            assert!(
+                !supports_opps(
+                    &fdt,
+                    fdt.get_by_path(TABLE_PATH).unwrap(),
+                    fdt.get_by_path(RAIL_PATH).unwrap(),
+                    calibration(300, 300, 0),
+                    &margins,
+                    &OPPS,
+                ),
+                "bad opp-300000000 microvolt tuple {tuple:?} must be rejected"
+            );
+        }
+
+        // Malformed opp-supported-hw on opp-300000000 (non-bin0, partial grade mask,
+        // or extra trailing cell) must reject 4-OPP while keeping 2-OPP.
+        let bad_hw: &[&[u32]] = &[&[0x08, 0xffff], &[0xff, 0x0fff], &[0xff, 0xffff, 0]];
+        for hw in bad_hw {
+            let mut fdt = Fdt::from_bytes(ROCK4D_DTB).unwrap();
+            let opp_id = fdt.get_by_path(OPP_300M_PATH).unwrap().id();
+            fdt.node_mut(opp_id)
+                .unwrap()
+                .get_property_mut("opp-supported-hw")
+                .unwrap()
+                .set_u32_ls(hw);
+            assert!(
+                !supports_opps(
+                    &fdt,
+                    fdt.get_by_path(TABLE_PATH).unwrap(),
+                    fdt.get_by_path(RAIL_PATH).unwrap(),
+                    [0; 6],
+                    &margins,
+                    &OPPS,
+                ),
+                "bad opp-supported-hw {hw:?} must be rejected"
+            );
+            assert!(supports_opps(
+                &fdt,
+                fdt.get_by_path(TABLE_PATH).unwrap(),
+                fdt.get_by_path(RAIL_PATH).unwrap(),
+                [0; 6],
+                &margins,
+                &[IDLE, ACTIVE],
+            ));
+        }
+    }
+
+    #[test]
+    fn rock4d_dtb_bin0_lookup_handles_sibling_bins_duplicates_and_bad_margins() {
+        let fdt = Fdt::from_bytes(ROCK4D_DTB).unwrap();
+        let table = fdt.get_by_path(TABLE_PATH).unwrap();
+        let rail = fdt.get_by_path(RAIL_PATH).unwrap();
+
+        // rock-4d.dtb defines opp-s-500000000 (mask 0x08) before opp-500000000 (mask 0xf7).
+        let opp500 = find_bin0_opp(&fdt, table, 500_000_000).unwrap();
+        assert_eq!(opp500.name(), "opp-500000000");
+        assert!(find_bin0_opp(&fdt, table, INTERMEDIATE_HZ).is_some());
+
+        // Making the sibling node also claim bin 0 creates a duplicate and must fail closed.
+        let mut dup_fdt = Fdt::from_bytes(ROCK4D_DTB).unwrap();
+        let sibling_id = dup_fdt
+            .get_by_path("/npu-opp-table/opp-s-500000000")
+            .unwrap()
+            .id();
+        dup_fdt
+            .node_mut(sibling_id)
+            .unwrap()
+            .get_property_mut("opp-supported-hw")
+            .unwrap()
+            .set_u32_ls(&[0x09, 0xffff]);
+        assert!(
+            find_bin0_opp(
+                &dup_fdt,
+                dup_fdt.get_by_path(TABLE_PATH).unwrap(),
+                500_000_000
+            )
+            .is_none()
+        );
+
+        // Malformed or mismatched read-margin tables must reject qualification.
+        assert!(!supports_opps(
+            &fdt,
+            table,
+            rail,
+            [0; 6],
+            &[855_000, 1, 765_000],
+            &OPPS
+        ));
+        assert!(!supports_opps(
+            &fdt,
+            table,
+            rail,
+            [0; 6],
+            &[880_000, 1, 765_000, 2],
+            &OPPS
+        ));
+        assert!(supports_opps(
+            &fdt,
+            table,
+            rail,
+            [0; 6],
+            &[880_000, 1, 765_000, 2],
+            &[IDLE, ACTIVE]
+        ));
+    }
 }

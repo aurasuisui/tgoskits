@@ -34,7 +34,7 @@ use crate::mmio::iomap;
 mod power;
 #[cfg(target_arch = "aarch64")]
 pub use power::GovernorWorker;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", test))]
 mod rock4d;
 
 const NPU_CLOCK_NAME: &str = "clk_npu";
