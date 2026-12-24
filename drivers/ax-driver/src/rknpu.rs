@@ -23,7 +23,7 @@ pub use rockchip_npu::{
     ioctrl::{RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit},
 };
 use rockchip_npu::{
-    GemPool, Rknpu, RknpuConfig, RknpuData, RknpuError, RknpuType, core_mask_for_index,
+    GemPool, GemSyncOp, Rknpu, RknpuConfig, RknpuData, RknpuError, RknpuType, core_mask_for_index,
     ioctrl::submit_with_gate, normalize_core_mask_with_busy, registers::RknpuCore, run_action,
     supported_core_count,
 };
@@ -807,6 +807,35 @@ impl RknpuRuntime {
         cleanup_gem_if_safe(self.device_state(), || gem.destroy(handle))
     }
 
+    fn prepare_mem_sync(&self, args: &RknpuMemSync) -> Result<GemSyncOp, Error> {
+        let gem = self.gem.lock();
+        self.ensure_operational()?;
+        gem.prepare_sync(args).map_err(|_| Error::InvalidData)
+    }
+
+    fn prepare_mem_sync_handle(
+        &self,
+        handle: u32,
+        args: &RknpuMemSync,
+    ) -> Result<GemSyncOp, Error> {
+        let gem = self.gem.lock();
+        self.ensure_operational()?;
+        gem.prepare_sync_handle(handle, args)
+            .map_err(|_| Error::InvalidData)
+    }
+
+    fn mem_sync(&self, args: &mut RknpuMemSync) -> Result<(), Error> {
+        let sync_op = self.prepare_mem_sync(args)?;
+        sync_op.execute();
+        Ok(())
+    }
+
+    fn mem_sync_handle(&self, handle: u32, args: &mut RknpuMemSync) -> Result<(), Error> {
+        let sync_op = self.prepare_mem_sync_handle(handle, args)?;
+        sync_op.execute();
+        Ok(())
+    }
+
     fn submit_with_clock(
         &self,
         args: &mut RknpuSubmit,
@@ -1218,7 +1247,13 @@ pub fn mem_import(
 }
 
 pub fn mem_sync(args: &mut RknpuMemSync) -> Result<(), Error> {
-    with_gem(|gem| gem.sync(args).map_err(|_| Error::InvalidData))
+    get_runtime()?.mem_sync(args)
+}
+
+/// Synchronize CPU/device cache visibility for a known GEM handle without
+/// holding the global GEM pool spinlock across cache maintenance.
+pub fn mem_sync_handle(handle: u32, args: &mut RknpuMemSync) -> Result<(), Error> {
+    get_runtime()?.mem_sync_handle(handle, args)
 }
 
 /// Release a GEM handle, freeing an owned allocation or dropping the retainer of
@@ -2448,5 +2483,318 @@ mod tests {
         assert_eq!(snap.busy_rejects, 1);
         assert_eq!(snap.max_concurrent_cores, 1);
         assert_eq!(clock(), 200);
+    }
+
+    struct SyncTestDmaOp {
+        live_bytes: core::sync::atomic::AtomicUsize,
+        dealloc_calls: core::sync::atomic::AtomicUsize,
+        flush_calls: core::sync::atomic::AtomicUsize,
+        invalidate_calls: core::sync::atomic::AtomicUsize,
+        on_sync: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    impl SyncTestDmaOp {
+        fn new(on_sync: Option<Box<dyn Fn() + Send + Sync>>) -> Self {
+            Self {
+                live_bytes: core::sync::atomic::AtomicUsize::new(0),
+                dealloc_calls: core::sync::atomic::AtomicUsize::new(0),
+                flush_calls: core::sync::atomic::AtomicUsize::new(0),
+                invalidate_calls: core::sync::atomic::AtomicUsize::new(0),
+                on_sync,
+            }
+        }
+    }
+
+    impl DmaOp for SyncTestDmaOp {
+        fn page_size(&self) -> usize {
+            4096
+        }
+
+        unsafe fn alloc_contiguous(
+            &self,
+            _constraints: DmaConstraints,
+            layout: Layout,
+        ) -> Option<DmaAllocHandle> {
+            let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })?;
+            self.live_bytes.fetch_add(layout.size(), Ordering::SeqCst);
+            Some(unsafe { DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as u64).into(), layout) })
+        }
+
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+            unsafe { alloc::alloc::dealloc(handle.allocation_ptr().as_ptr(), handle.layout()) };
+            self.live_bytes.fetch_sub(handle.size(), Ordering::SeqCst);
+            self.dealloc_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        unsafe fn alloc_coherent(
+            &self,
+            _constraints: DmaConstraints,
+            _layout: Layout,
+        ) -> Option<DmaAllocHandle> {
+            None
+        }
+
+        unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) -> Result<(), DmaError> {
+            Ok(())
+        }
+
+        unsafe fn map_streaming(
+            &self,
+            _constraints: DmaConstraints,
+            _addr: NonNull<u8>,
+            _size: NonZeroUsize,
+            _direction: DmaDirection,
+        ) -> Result<DmaMapHandle, DmaError> {
+            Err(DmaError::NoMemory)
+        }
+
+        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+
+        fn flush(&self, _addr: NonNull<u8>, _size: usize) {
+            self.flush_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = &self.on_sync {
+                hook();
+            }
+        }
+
+        fn invalidate(&self, _addr: NonNull<u8>, _size: usize) {
+            self.invalidate_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = &self.on_sync {
+                hook();
+            }
+        }
+    }
+
+    fn build_noncoherent_sync_runtime(
+        on_sync: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> (
+        StdArc<RknpuRuntime>,
+        Vec<Box<MockMmioPage>>,
+        &'static SyncTestDmaOp,
+    ) {
+        let op: &'static SyncTestDmaOp = Box::leak(Box::new(SyncTestDmaOp::new(on_sync)));
+        let dma = DeviceDma::new(
+            DmaDeviceInfo::new(
+                dma_api::DmaDomainId::Direct,
+                dma_api::DmaCoherency::NonCoherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            op,
+        );
+        let pages: Vec<Box<MockMmioPage>> = (0..2).map(|_| MockMmioPage::new()).collect();
+        let addrs: Vec<NonNull<u8>> = pages.iter().map(|p| p.base_ptr()).collect();
+        let npu = Rknpu::new(
+            &addrs,
+            RknpuConfig {
+                rknpu_type: RknpuType::Rk3576,
+            },
+            dma,
+        )
+        .expect("noncoherent mock Rknpu construction should succeed");
+        let rt = StdArc::new(
+            RknpuRuntime::from_rknpu(npu, Vec::new())
+                .expect("noncoherent mock RknpuRuntime construction should succeed"),
+        );
+        (rt, pages, op)
+    }
+
+    #[test]
+    fn mem_sync_runs_concurrent_cache_maintenance_outside_gem_lock() {
+        use std::sync::{Condvar, Mutex};
+
+        let gate = StdArc::new((Mutex::new(0usize), Condvar::new()));
+        let gate_hook = gate.clone();
+        let (rt, _pages, op) = build_noncoherent_sync_runtime(Some(Box::new(move || {
+            let (lock, cv) = &*gate_hook;
+            let mut entered = lock.lock().unwrap();
+            *entered += 1;
+            cv.notify_all();
+            let (entered, _) = cv
+                .wait_timeout_while(entered, Duration::from_secs(2), |count| *count < 2)
+                .unwrap();
+            assert!(
+                *entered >= 2,
+                "concurrent MEM_SYNC blocked on GemPool lock (entered={})",
+                *entered
+            );
+        })));
+
+        let owner = GemOwner::default();
+        let mut a = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        let mut b = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        rt.gem.lock().create(&owner, &mut a).unwrap();
+        rt.gem.lock().create(&owner, &mut b).unwrap();
+
+        let rt1 = rt.clone();
+        let t1 = thread::spawn(move || {
+            let mut s = RknpuMemSync {
+                flags: 1,
+                reserved: 0,
+                obj_addr: a.obj_addr,
+                offset: 0,
+                size: 4096,
+            };
+            rt1.mem_sync_handle(a.handle, &mut s)
+        });
+        let rt2 = rt.clone();
+        let t2 = thread::spawn(move || {
+            let mut s = RknpuMemSync {
+                flags: 1,
+                reserved: 0,
+                obj_addr: b.obj_addr,
+                offset: 0,
+                size: 4096,
+            };
+            rt2.mem_sync_handle(b.handle, &mut s)
+        });
+        assert_eq!(t1.join().unwrap(), Ok(()));
+        assert_eq!(t2.join().unwrap(), Ok(()));
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 2);
+
+        *gate.0.lock().unwrap() = 0;
+        let rt3 = rt.clone();
+        let t3 = thread::spawn(move || {
+            let mut s = RknpuMemSync {
+                flags: 2,
+                reserved: 0,
+                obj_addr: a.obj_addr,
+                offset: 0,
+                size: 4096,
+            };
+            rt3.mem_sync(&mut s)
+        });
+        let rt4 = rt.clone();
+        let t4 = thread::spawn(move || {
+            let mut s = RknpuMemSync {
+                flags: 2,
+                reserved: 0,
+                obj_addr: b.obj_addr,
+                offset: 0,
+                size: 4096,
+            };
+            rt4.mem_sync(&mut s)
+        });
+        assert_eq!(t3.join().unwrap(), Ok(()));
+        assert_eq!(t4.join().unwrap(), Ok(()));
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn mem_destroy_during_inflight_mem_sync_pins_backing_until_sync_finishes() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let (rt, _pages, op) = build_noncoherent_sync_runtime(Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .expect("test controller must release in-flight sync");
+        })));
+
+        let owner = GemOwner::default();
+        let mut buf = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        rt.gem.lock().create(&owner, &mut buf).unwrap();
+        assert_eq!(op.live_bytes.load(Ordering::SeqCst), 4096);
+
+        let rt_worker = rt.clone();
+        let worker = thread::spawn(move || {
+            let mut sync = RknpuMemSync {
+                flags: 1,
+                reserved: 0,
+                obj_addr: buf.obj_addr,
+                offset: 0,
+                size: 4096,
+            };
+            rt_worker.mem_sync_handle(buf.handle, &mut sync)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must enter DmaOp::flush");
+
+        assert!(
+            rt.gem.try_lock().is_some(),
+            "GemPool spinlock must not be held during cache maintenance"
+        );
+        assert_eq!(rt.destroy_gem(buf.handle), Ok(()));
+        assert!(rt.gem.lock().get_buffer_info(buf.handle).is_none());
+
+        assert_eq!(op.dealloc_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(op.live_bytes.load(Ordering::SeqCst), 4096);
+
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Ok(()));
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(op.dealloc_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(op.live_bytes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn mem_sync_rejects_quarantined_and_invalid_ranges_without_cache_ops() {
+        let (rt, _pages, op) = build_noncoherent_sync_runtime(None);
+        let owner = GemOwner::default();
+        let mut a = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        let mut b = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        rt.gem.lock().create(&owner, &mut a).unwrap();
+        rt.gem.lock().create(&owner, &mut b).unwrap();
+
+        let mut mismatch = RknpuMemSync {
+            flags: 3,
+            reserved: 0,
+            obj_addr: a.obj_addr,
+            offset: 0,
+            size: 64,
+        };
+        assert_eq!(
+            rt.mem_sync_handle(b.handle, &mut mismatch),
+            Err(Error::InvalidData)
+        );
+        let mut oob = RknpuMemSync {
+            flags: 3,
+            reserved: 0,
+            obj_addr: a.obj_addr,
+            offset: 4096,
+            size: 1,
+        };
+        assert_eq!(
+            rt.mem_sync_handle(a.handle, &mut oob),
+            Err(Error::InvalidData)
+        );
+        assert_eq!(rt.mem_sync(&mut oob), Err(Error::InvalidData));
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), 0);
+
+        rt.quarantine();
+        let mut valid = RknpuMemSync {
+            flags: 3,
+            reserved: 0,
+            obj_addr: a.obj_addr,
+            offset: 0,
+            size: 4096,
+        };
+        assert_eq!(
+            rt.mem_sync_handle(a.handle, &mut valid),
+            Err(Error::Quarantined)
+        );
+        assert_eq!(rt.mem_sync(&mut valid), Err(Error::Quarantined));
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), 0);
     }
 }
