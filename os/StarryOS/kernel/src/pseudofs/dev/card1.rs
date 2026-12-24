@@ -399,14 +399,130 @@ fn dispatch_action(kind: RknpuAction, value: u32) -> Result<u32, rknpu::Error> {
     rknpu::action(kind)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HandleEntry {
+    global_handle: u32,
+    cpu_base: u64,
+    size: usize,
+}
+
+/// Per-open GEM handle namespace with an allocation-free CPU-range index.
+///
+/// Each owned or imported GEM buffer has an immutable `(cpu_base, size)` over
+/// its lifetime. Indexing those ranges locally lets `MEM_SYNC` and `load_tasks`
+/// verify ownership and resolve the target global handle in O(log N) time
+/// without allocating a handle `Vec` or repeatedly locking the global GEM pool.
+struct HandleTable {
+    entries: BTreeMap<u32, HandleEntry>,
+    /// Keyed by `(cpu_base, local_handle)` so duplicate imports of the same
+    /// dma-buf retain independent entries until each local handle is removed.
+    cpu_ranges: BTreeMap<(u64, u32), (usize, u32)>,
+    max_size: usize,
+    next_handle: u32,
+}
+
+impl HandleTable {
+    fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            cpu_ranges: BTreeMap::new(),
+            max_size: 0,
+            next_handle: 1,
+        }
+    }
+
+    fn insert(&mut self, global_handle: u32, cpu_base: u64, size: usize) -> VfsResult<u32> {
+        for _ in 0..=u32::MAX {
+            let handle = self.next_handle;
+            self.next_handle = handle.wrapping_add(1);
+            if handle == 0 || self.entries.contains_key(&handle) {
+                continue;
+            }
+            self.entries.insert(
+                handle,
+                HandleEntry {
+                    global_handle,
+                    cpu_base,
+                    size,
+                },
+            );
+            self.cpu_ranges
+                .insert((cpu_base, handle), (size, global_handle));
+            self.max_size = self.max_size.max(size);
+            return Ok(handle);
+        }
+        Err(VfsError::NoMemory)
+    }
+
+    fn global_handle(&self, handle: u32) -> VfsResult<u32> {
+        self.entries
+            .get(&handle)
+            .map(|entry| entry.global_handle)
+            .ok_or(VfsError::InvalidInput)
+    }
+
+    fn remove(&mut self, handle: u32) -> VfsResult<u32> {
+        let entry = self.entries.remove(&handle).ok_or(VfsError::InvalidInput)?;
+        self.cpu_ranges.remove(&(entry.cpu_base, handle));
+        if entry.size == self.max_size {
+            self.max_size = self
+                .entries
+                .values()
+                .map(|item| item.size)
+                .max()
+                .unwrap_or(0);
+        }
+        Ok(entry.global_handle)
+    }
+
+    fn global_handles(&self) -> Vec<u32> {
+        self.entries
+            .values()
+            .map(|entry| entry.global_handle)
+            .collect()
+    }
+
+    fn drain_global_handles(&mut self) -> Vec<u32> {
+        self.cpu_ranges.clear();
+        self.max_size = 0;
+        core::mem::take(&mut self.entries)
+            .into_values()
+            .map(|entry| entry.global_handle)
+            .collect()
+    }
+
+    fn find_cpu_range(&self, address: u64, offset: u64, length: u64) -> Option<u32> {
+        if self.max_size == 0 {
+            return None;
+        }
+        for (&(base, _local), &(size, global_handle)) in
+            self.cpu_ranges.range(..=(address, u32::MAX)).rev()
+        {
+            let address_offset = address - base;
+            if address_offset >= self.max_size as u64 {
+                break;
+            }
+            if base.checked_add(size as u64).is_none() || address_offset >= size as u64 {
+                continue;
+            }
+            let Some(total_offset) = address_offset.checked_add(offset) else {
+                continue;
+            };
+            if range_contains(0, size, total_offset, length) {
+                return Some(global_handle);
+            }
+        }
+        None
+    }
+}
+
 struct Card1File {
     monitor_pid: Mutex<Option<usize>>,
     base: KernelFile,
     owner: GemOwner,
     /// Local handles are translated to global driver handles. This prevents a
     /// handle obtained from another card1 open from reaching the NPU GEM pool.
-    handles: Mutex<BTreeMap<u32, u32>>,
-    next_handle: Mutex<u32>,
+    handles: Mutex<HandleTable>,
     /// Serializes operations that validate and then use a GEM buffer. In
     /// particular, `MemDestroy` cannot free a buffer between submit validation
     /// and programming its DMA address.
@@ -421,40 +537,21 @@ impl Card1File {
             monitor_pid: Mutex::new(None),
             base,
             owner: GemOwner::default(),
-            handles: Mutex::new(BTreeMap::new()),
-            next_handle: Mutex::new(1),
+            handles: Mutex::new(HandleTable::new()),
             operation: Mutex::new(()),
         }
     }
 
-    fn add_handle(&self, global_handle: u32) -> VfsResult<u32> {
-        let mut handles = self.handles.lock();
-        let mut next = self.next_handle.lock();
-        for _ in 0..=u32::MAX {
-            let handle = *next;
-            *next = handle.wrapping_add(1);
-            if handle == 0 || handles.contains_key(&handle) {
-                continue;
-            }
-            handles.insert(handle, global_handle);
-            return Ok(handle);
-        }
-        Err(VfsError::NoMemory)
+    fn add_handle(&self, global_handle: u32, cpu_base: u64, size: usize) -> VfsResult<u32> {
+        self.handles.lock().insert(global_handle, cpu_base, size)
     }
 
     fn global_handle(&self, handle: u32) -> VfsResult<u32> {
-        self.handles
-            .lock()
-            .get(&handle)
-            .copied()
-            .ok_or(VfsError::InvalidInput)
+        self.handles.lock().global_handle(handle)
     }
 
     fn remove_handle(&self, handle: u32) -> VfsResult<u32> {
-        self.handles
-            .lock()
-            .remove(&handle)
-            .ok_or(VfsError::InvalidInput)
+        self.handles.lock().remove(handle)
     }
 
     fn exported_gem_buffer(&self, handle: u32) -> StarryResult<ExportedGemBuffer> {
@@ -462,33 +559,10 @@ impl Card1File {
         exported_gem_buffer(global_handle)
     }
 
-    fn find_cpu_range(&self, address: u64, offset: u64, length: u64) -> VfsResult<bool> {
-        let handles: Vec<u32> = self.handles.lock().values().copied().collect();
-        for global_handle in handles {
-            let (base, size) = match observed(
-                Call::Lookup,
-                rknpu::obj_addr_and_size(global_handle),
-                0,
-                None,
-            ) {
-                Ok(range) => range,
-                Err(rknpu::Error::NotFound) => continue,
-                Err(err) => return Err(map_rknpu_err(err)),
-            };
-            let Some(address_offset) = address.checked_sub(base as u64) else {
-                continue;
-            };
-            if address_offset >= size as u64 {
-                continue;
-            }
-            let Some(total_offset) = address_offset.checked_add(offset) else {
-                continue;
-            };
-            if range_contains(0, size, total_offset, length) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    fn find_cpu_range(&self, address: u64, offset: u64, length: u64) -> Option<u32> {
+        self.handles
+            .lock()
+            .find_cpu_range(address, offset, length)
     }
 
     fn submit_task_span(
@@ -574,7 +648,10 @@ impl Card1File {
             return Err(VfsError::BadAddress);
         }
 
-        if !self.find_cpu_range(args.task_obj_addr, byte_offset as u64, byte_len as u64)? {
+        if self
+            .find_cpu_range(args.task_obj_addr, byte_offset as u64, byte_len as u64)
+            .is_none()
+        {
             return Err(VfsError::BadAddress);
         }
         // SAFETY: task_addr is within a GEM owned by this open description;
@@ -604,7 +681,7 @@ impl Card1File {
         // The per-open operation mutex pins this handle set throughout submit.
         // Resolve its immutable DMA extents once; every command still receives
         // the same checked containment test against buffers owned by this file.
-        let handles: Vec<u32> = self.handles.lock().values().copied().collect();
+        let handles = self.handles.lock().global_handles();
         let mut buffers = Vec::with_capacity(handles.len());
         for handle in handles {
             match observed(Call::Lookup, rknpu::buffer_info(handle), 0, None) {
@@ -942,13 +1019,18 @@ impl Card1File {
                 )
                 .map_err(map_rknpu_err)?;
                 let global_handle = mem_create_args.handle;
-                let local_handle = match self.add_handle(global_handle) {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        destroy_gem_or_defer(global_handle);
-                        return Err(error);
-                    }
+                let Ok(size) = usize::try_from(mem_create_args.sram_size) else {
+                    destroy_gem_or_defer(global_handle);
+                    return Err(VfsError::InvalidData);
                 };
+                let local_handle =
+                    match self.add_handle(global_handle, mem_create_args.obj_addr, size) {
+                        Ok(handle) => handle,
+                        Err(error) => {
+                            destroy_gem_or_defer(global_handle);
+                            return Err(error);
+                        }
+                    };
                 mem_create_args.handle = local_handle;
                 if let Err(error) = copy_to_user(current, arg, bytemuck::bytes_of(&mem_create_args))
                 {
@@ -975,11 +1057,18 @@ impl Card1File {
             RknpuCmd::MemSync => {
                 let mut mem_sync = RknpuMemSync::default();
                 copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_sync), arg)?;
-                if !self.find_cpu_range(mem_sync.obj_addr, mem_sync.offset, mem_sync.size)? {
+                let Some(global_handle) =
+                    self.find_cpu_range(mem_sync.obj_addr, mem_sync.offset, mem_sync.size)
+                else {
                     return Err(VfsError::InvalidData);
-                }
-                observed(Call::Gem, rknpu::mem_sync(&mut mem_sync), 0, None)
-                    .map_err(map_rknpu_err)?;
+                };
+                observed(
+                    Call::Gem,
+                    rknpu::mem_sync_handle(global_handle, &mut mem_sync),
+                    0,
+                    None,
+                )
+                .map_err(map_rknpu_err)?;
                 copy_to_user(current, arg, bytemuck::bytes_of(&mem_sync))?;
             }
             RknpuCmd::Action => {
@@ -1018,12 +1107,14 @@ impl Card1File {
     fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<PrimeRollback<'_>> {
         let req = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
         let buf = resolve_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
+        let cpu_base = buf.dma_cpu_base().ok_or(VfsError::InvalidInput)?;
+        let size = buf.dma_size();
         let global_handle = observed(
             Call::Gem,
             rknpu::mem_import(
                 buf.dma_phys_base() as u64,
-                buf.dma_cpu_base().ok_or(VfsError::InvalidInput)?,
-                buf.dma_size(),
+                cpu_base,
+                size,
                 0,
                 buf.dma_retainer(),
             ),
@@ -1031,7 +1122,7 @@ impl Card1File {
             None,
         )
         .map_err(map_rknpu_err)?;
-        req.handle = match self.add_handle(global_handle) {
+        req.handle = match self.add_handle(global_handle, cpu_base as u64, size) {
             Ok(handle) => handle,
             Err(error) => {
                 destroy_gem_or_defer(global_handle);
@@ -1142,8 +1233,8 @@ impl Drop for Card1File {
             MONITORS.lock().remove(&pid);
             ACTIVE_MONITORS.fetch_sub(1, core::sync::atomic::Ordering::Release);
         }
-        let handles = core::mem::take(&mut *self.handles.lock());
-        destroy_batch(handles.into_values(), destroy_observed, defer_gem_destroy);
+        let handles = self.handles.lock().drain_global_handles();
+        destroy_batch(handles, destroy_observed, defer_gem_destroy);
     }
 }
 
@@ -1960,5 +2051,80 @@ mod tests {
             ACTIVE_MONITORS.load(core::sync::atomic::Ordering::Acquire),
             active_before
         );
+    }
+
+    #[test]
+    fn handle_table_resolves_owned_cpu_ranges_and_isolates_opens() {
+        let mut file_a = HandleTable::new();
+        let file_b = HandleTable::new();
+
+        assert_eq!(file_a.find_cpu_range(0x1000, 0, 16), None);
+
+        let local_1 = file_a.insert(101, 0x1000_0000, 0x4000).unwrap();
+        let local_2 = file_a.insert(102, 0x2000_0000, 0x2000).unwrap();
+        assert_ne!(local_1, local_2);
+        assert_eq!(file_a.global_handle(local_1), Ok(101));
+        assert_eq!(file_a.global_handle(local_2), Ok(102));
+
+        assert_eq!(file_a.find_cpu_range(0x1000_0000, 0, 0x4000), Some(101));
+        assert_eq!(file_a.find_cpu_range(0x1000_0100, 0x200, 0x3d00), Some(101));
+        assert_eq!(file_a.find_cpu_range(0x1000_3fff, 1, 0), Some(101));
+        assert_eq!(file_a.find_cpu_range(0x2000_0000, 0, 0), Some(102));
+
+        assert_eq!(file_b.find_cpu_range(0x1000_0000, 0, 64), None);
+
+        assert_eq!(file_a.find_cpu_range(0x1000_4000, 0, 0), None);
+        assert_eq!(file_a.find_cpu_range(0x1000_0000, 0x4000, 1), None);
+        assert_eq!(file_a.find_cpu_range(0x1000_0001, u64::MAX, 1), None);
+        assert_eq!(file_a.find_cpu_range(0x1000_0000, 0, u64::MAX), None);
+        assert_eq!(file_a.find_cpu_range(u64::MAX, 0, 1), None);
+
+        assert_eq!(file_a.remove(local_1), Ok(101));
+        assert_eq!(file_a.find_cpu_range(0x1000_0000, 0, 64), None);
+        assert_eq!(file_a.max_size, 0x2000);
+        assert_eq!(file_a.find_cpu_range(0x2000_0000, 0, 0x2000), Some(102));
+    }
+
+    #[test]
+    fn handle_table_handles_duplicate_imports_overlapping_ranges_and_drain() {
+        let mut table = HandleTable::new();
+
+        let dup_1 = table.insert(201, 0x4000_0000, 0x2000).unwrap();
+        let dup_2 = table.insert(202, 0x4000_0000, 0x2000).unwrap();
+        assert_ne!(dup_1, dup_2);
+        assert_eq!(table.global_handle(dup_2), Ok(202));
+        assert!(matches!(
+            table.find_cpu_range(0x4000_0100, 0x100, 0x400),
+            Some(201 | 202)
+        ));
+        assert_eq!(table.remove(dup_1), Ok(201));
+        assert_eq!(
+            table.find_cpu_range(0x4000_0100, 0x100, 0x400),
+            Some(202)
+        );
+
+        let outer = table.insert(301, 0x5000_0000, 0x8000).unwrap();
+        let _inner = table.insert(302, 0x5000_2000, 0x1000).unwrap();
+        assert_eq!(table.find_cpu_range(0x5000_4000, 0, 0x1000), Some(301));
+        assert_eq!(table.remove(outer), Ok(301));
+        assert_eq!(table.find_cpu_range(0x5000_4000, 0, 0x1000), None);
+        assert_eq!(table.max_size, 0x2000);
+
+        let mut drained = table.drain_global_handles();
+        drained.sort_unstable();
+        assert_eq!(drained, alloc::vec![202, 302]);
+        assert_eq!(table.max_size, 0);
+        assert_eq!(table.find_cpu_range(0x4000_0000, 0, 16), None);
+        assert_eq!(table.find_cpu_range(0x5000_2000, 0, 16), None);
+
+        // Zero-sized entry never matches; wrap-around skips 0 and occupied local handles.
+        let mut wrap = HandleTable::new();
+        let first = wrap.insert(401, 0x6000_0000, 0).unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(wrap.find_cpu_range(0x6000_0000, 0, 0), None);
+        wrap.next_handle = u32::MAX;
+        assert_eq!(wrap.insert(402, 0x7000_0000, 0x1000), Ok(u32::MAX));
+        assert_eq!(wrap.insert(403, 0x8000_0000, 0x1000), Ok(2));
+        assert_eq!(wrap.find_cpu_range(0x8000_0000, 0, 0x1000), Some(403));
     }
 }

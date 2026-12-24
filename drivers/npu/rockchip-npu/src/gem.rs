@@ -13,6 +13,9 @@ use crate::{
 
 const RKNPU_MEM_CACHEABLE: u32 = 1 << 1;
 const RKNPU_MEM_WRITE_COMBINE: u32 = 1 << 2;
+const RKNPU_MEM_SYNC_TO_DEVICE: u32 = 1 << 0;
+const RKNPU_MEM_SYNC_FROM_DEVICE: u32 = 1 << 1;
+const RKNPU_MEM_SYNC_DIR_MASK: u32 = RKNPU_MEM_SYNC_TO_DEVICE | RKNPU_MEM_SYNC_FROM_DEVICE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GemCachePolicy {
@@ -163,9 +166,125 @@ enum GemBuffer {
     Imported(ImportedBuffer),
 }
 
+impl GemBuffer {
+    fn cpu_range(&self) -> (u64, usize) {
+        match self {
+            GemBuffer::Owned { data, .. } => (data.as_ptr().as_ptr() as u64, data.bytes_len()),
+            GemBuffer::Imported(buffer) => (buffer.obj_addr as u64, buffer.size),
+        }
+    }
+}
+
+struct GemSyncTarget {
+    data: Arc<OwnedGem>,
+    offset: usize,
+    size: usize,
+    flags: u32,
+}
+
+/// A validated cache-maintenance operation pinned to its underlying GEM backing.
+///
+/// Created while briefly holding the [`GemPool`] lock via [`GemPool::prepare_sync`]
+/// or [`GemPool::prepare_sync_handle`], then executed outside that lock via
+/// [`GemSyncOp::execute`]. Retaining the [`Arc`] keeps the backing DMA pages and
+/// resource charges alive if a concurrent [`GemPool::destroy`] removes the handle
+/// before cache maintenance completes.
+pub struct GemSyncOp {
+    target: Option<GemSyncTarget>,
+}
+
+impl GemSyncOp {
+    const fn noop() -> Self {
+        Self { target: None }
+    }
+
+    /// Executes the prepared cache maintenance outside the [`GemPool`] lock.
+    ///
+    /// Owned buffers with `NonCacheable` or `WriteCombine` flags are still
+    /// synchronized because `ContiguousArray` allocates from normal cached
+    /// linear RAM and StarryOS currently maps `PhysicalResolvedPageCapped`
+    /// without `MappingFlags::UNCACHED`; skipping maintenance would risk stale
+    /// DMA data on non-coherent hardware such as RK3576. Imported buffers remain
+    /// validated no-ops because coherent dma-heap allocations back them.
+    pub fn execute(self) {
+        let Some(target) = self.target else {
+            return;
+        };
+        if target.flags & RKNPU_MEM_SYNC_TO_DEVICE != 0 {
+            target
+                .data
+                .prepare_for_device(target.offset..target.offset + target.size);
+        }
+        if target.flags & RKNPU_MEM_SYNC_FROM_DEVICE != 0 {
+            target
+                .data
+                .complete_for_cpu(target.offset..target.offset + target.size);
+        }
+    }
+}
+
+fn validate_sync_range(
+    base: u64,
+    buf_len: usize,
+    args: &RknpuMemSync,
+) -> Result<(usize, usize), RknpuError> {
+    let end = base
+        .checked_add(buf_len as u64)
+        .ok_or(RknpuError::InvalidHandle)?;
+    if args.obj_addr < base || args.obj_addr >= end {
+        return Err(RknpuError::InvalidHandle);
+    }
+    let base_offset = args.obj_addr - base;
+    let offset = args
+        .offset
+        .checked_add(base_offset)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or(RknpuError::InvalidParameter)?;
+    let requested_size = usize::try_from(args.size).map_err(|_| RknpuError::InvalidParameter)?;
+    let size = if requested_size == 0 {
+        buf_len.saturating_sub(offset)
+    } else {
+        requested_size
+    };
+    if offset > buf_len || size > buf_len.saturating_sub(offset) {
+        return Err(RknpuError::InvalidParameter);
+    }
+    Ok((offset, size))
+}
+
+fn prepare_sync_buffer(buffer: &GemBuffer, args: &RknpuMemSync) -> Result<GemSyncOp, RknpuError> {
+    let (base, buf_len) = buffer.cpu_range();
+    let (offset, size) = validate_sync_range(base, buf_len, args)?;
+    match buffer {
+        GemBuffer::Owned { data, .. } => {
+            let dir_flags = args.flags & RKNPU_MEM_SYNC_DIR_MASK;
+            if dir_flags == 0 || size == 0 {
+                return Ok(GemSyncOp::noop());
+            }
+            Ok(GemSyncOp {
+                target: Some(GemSyncTarget {
+                    data: data.clone(),
+                    offset,
+                    size,
+                    flags: dir_flags,
+                }),
+            })
+        }
+        GemBuffer::Imported(_) => {
+            // Imported buffers come from the coherent dma-heap, so there is
+            // nothing to flush/invalidate — sync is a validated no-op.
+            Ok(GemSyncOp::noop())
+        }
+    }
+}
+
 pub struct GemPool {
     dma: DeviceDma,
     pool: BTreeMap<u32, GemBuffer>,
+    /// Secondary index keyed by `(cpu_base_addr, handle)` storing buffer length
+    /// so address-based sync lookup avoids scanning the entire GEM pool.
+    cpu_ranges: BTreeMap<(u64, u32), usize>,
+    max_buffer_size: usize,
     handle_counter: u32,
     usage: Arc<GemUsage>,
 }
@@ -175,8 +294,28 @@ impl GemPool {
         GemPool {
             dma,
             pool: BTreeMap::new(),
+            cpu_ranges: BTreeMap::new(),
+            max_buffer_size: 0,
             handle_counter: 1,
             usage: Arc::new(GemUsage::new(MAX_DEVICE_BYTES, MAX_DEVICE_OBJECTS)),
+        }
+    }
+
+    fn insert_buffer(&mut self, handle: u32, buffer: GemBuffer) {
+        let (base, size) = buffer.cpu_range();
+        let mut recompute_max = false;
+        if let Some(old) = self.pool.insert(handle, buffer) {
+            let (old_base, old_size) = old.cpu_range();
+            self.cpu_ranges.remove(&(old_base, handle));
+            if old_size == self.max_buffer_size {
+                recompute_max = true;
+            }
+        }
+        self.cpu_ranges.insert((base, handle), size);
+        if recompute_max {
+            self.max_buffer_size = self.cpu_ranges.values().copied().max().unwrap_or(0);
+        } else {
+            self.max_buffer_size = self.max_buffer_size.max(size);
         }
     }
 
@@ -227,7 +366,7 @@ impl GemPool {
         args.sram_size = data.len() as _;
         args.dma_addr = data.dma_addr().as_u64();
         args.obj_addr = data.as_ptr().as_ptr() as _;
-        self.pool.insert(
+        self.insert_buffer(
             args.handle,
             GemBuffer::Owned {
                 data: Arc::new(OwnedGem {
@@ -255,7 +394,7 @@ impl GemPool {
         retainer: Arc<dyn Any + Send + Sync>,
     ) -> u32 {
         let handle = self.next_handle();
-        self.pool.insert(
+        self.insert_buffer(
             handle,
             GemBuffer::Imported(ImportedBuffer {
                 obj_addr,
@@ -309,64 +448,53 @@ impl GemPool {
             .map(|info| (info.obj_addr, info.size))
     }
 
-    pub fn sync(&mut self, args: &mut RknpuMemSync) -> Result<(), RknpuError> {
-        const RKNPU_MEM_SYNC_TO_DEVICE: u32 = 1 << 0;
-        const RKNPU_MEM_SYNC_FROM_DEVICE: u32 = 1 << 1;
+    /// Validates and prepares a cache-maintenance operation for a known GEM
+    /// handle in O(log N) time so the caller can release the pool lock before
+    /// executing [`GemSyncOp::execute`].
+    pub fn prepare_sync_handle(
+        &self,
+        handle: u32,
+        args: &RknpuMemSync,
+    ) -> Result<GemSyncOp, RknpuError> {
+        let buffer = self.pool.get(&handle).ok_or(RknpuError::InvalidHandle)?;
+        prepare_sync_buffer(buffer, args)
+    }
 
-        // Locate the buffer whose CPU range covers `args.obj_addr`.
-        for buffer in self.pool.values_mut() {
-            match buffer {
-                GemBuffer::Owned { data, .. } => {
-                    let base = data.as_ptr().as_ptr() as u64;
-                    let Some(end) = base.checked_add(data.bytes_len() as u64) else {
-                        continue;
-                    };
-                    if args.obj_addr < base || args.obj_addr >= end {
-                        continue;
-                    }
-                    let base_offset = args.obj_addr - base;
-                    let offset = usize::try_from(args.offset.saturating_add(base_offset))
-                        .map_err(|_| RknpuError::InvalidParameter)?;
-                    let requested_size =
-                        usize::try_from(args.size).map_err(|_| RknpuError::InvalidParameter)?;
-                    let size = if requested_size == 0 {
-                        data.bytes_len().saturating_sub(offset)
-                    } else {
-                        requested_size
-                    };
-
-                    if offset > data.bytes_len() || size > data.bytes_len().saturating_sub(offset) {
-                        return Err(RknpuError::InvalidParameter);
-                    }
-
-                    if args.flags & RKNPU_MEM_SYNC_TO_DEVICE != 0 {
-                        data.prepare_for_device(offset..offset + size);
-                    }
-                    if args.flags & RKNPU_MEM_SYNC_FROM_DEVICE != 0 {
-                        data.complete_for_cpu(offset..offset + size);
-                    }
-                    return Ok(());
-                }
-                GemBuffer::Imported(buffer) => {
-                    let base = buffer.obj_addr as u64;
-                    let Some(end) = base.checked_add(buffer.size as u64) else {
-                        continue;
-                    };
-                    if args.obj_addr < base || args.obj_addr >= end {
-                        continue;
-                    }
-                    // Imported buffers come from the coherent dma-heap, so there
-                    // is nothing to flush/invalidate — sync is a no-op.
-                    return Ok(());
-                }
+    /// Validates and prepares a cache-maintenance operation by CPU address
+    /// using the secondary range index so the caller can release the pool lock
+    /// before executing [`GemSyncOp::execute`].
+    pub fn prepare_sync(&self, args: &RknpuMemSync) -> Result<GemSyncOp, RknpuError> {
+        if self.max_buffer_size == 0 {
+            return Err(RknpuError::InvalidHandle);
+        }
+        for (&(base, handle), &size) in self.cpu_ranges.range(..=(args.obj_addr, u32::MAX)).rev() {
+            let address_offset = args.obj_addr - base;
+            if address_offset >= self.max_buffer_size as u64 {
+                break;
+            }
+            if base.checked_add(size as u64).is_none() || address_offset >= size as u64 {
+                continue;
+            }
+            if let Some(buffer) = self.pool.get(&handle) {
+                return prepare_sync_buffer(buffer, args);
             }
         }
-
         Err(RknpuError::InvalidHandle)
     }
 
+    pub fn sync(&mut self, args: &mut RknpuMemSync) -> Result<(), RknpuError> {
+        self.prepare_sync(args)?.execute();
+        Ok(())
+    }
+
     pub fn destroy(&mut self, handle: u32) {
-        self.pool.remove(&handle);
+        if let Some(old) = self.pool.remove(&handle) {
+            let (old_base, old_size) = old.cpu_range();
+            self.cpu_ranges.remove(&(old_base, handle));
+            if old_size == self.max_buffer_size {
+                self.max_buffer_size = self.cpu_ranges.values().copied().max().unwrap_or(0);
+            }
+        }
     }
 
     pub fn comfirm_write_all(&mut self) -> Result<(), RknpuError> {
@@ -693,5 +821,400 @@ mod tests {
         assert_eq!(op.live_bytes.load(Ordering::Relaxed), 4096);
         drop(anchor);
         assert_eq!(op.live_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[derive(Default)]
+    struct SyncSpyOp {
+        live_bytes: AtomicUsize,
+        dealloc_calls: AtomicUsize,
+        flush_calls: AtomicUsize,
+        invalidate_calls: AtomicUsize,
+        last_flush_addr: AtomicUsize,
+        last_flush_size: AtomicUsize,
+        last_invalidate_addr: AtomicUsize,
+        last_invalidate_size: AtomicUsize,
+        order_log: AtomicUsize,
+    }
+
+    impl DmaOp for SyncSpyOp {
+        fn page_size(&self) -> usize {
+            4096
+        }
+
+        unsafe fn alloc_contiguous(
+            &self,
+            _: DmaConstraints,
+            layout: Layout,
+        ) -> Option<DmaAllocHandle> {
+            let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })?;
+            self.live_bytes.fetch_add(layout.size(), Ordering::SeqCst);
+            Some(unsafe { DmaAllocHandle::new(ptr, ptr, (ptr.as_ptr() as u64).into(), layout) })
+        }
+
+        unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+            unsafe { alloc::alloc::dealloc(handle.allocation_ptr().as_ptr(), handle.layout()) };
+            self.live_bytes.fetch_sub(handle.size(), Ordering::SeqCst);
+            self.dealloc_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        unsafe fn alloc_coherent(&self, _: DmaConstraints, _: Layout) -> Option<DmaAllocHandle> {
+            panic!("GEM uses contiguous allocations")
+        }
+
+        unsafe fn dealloc_coherent(&self, _: DmaAllocHandle) -> Result<(), DmaError> {
+            panic!("GEM uses contiguous allocations")
+        }
+
+        unsafe fn map_streaming(
+            &self,
+            _: DmaConstraints,
+            _: NonNull<u8>,
+            _: NonZeroUsize,
+            _: DmaDirection,
+        ) -> Result<DmaMapHandle, DmaError> {
+            panic!("GEM uses contiguous allocations")
+        }
+
+        unsafe fn unmap_streaming(&self, _: DmaMapHandle) {
+            panic!("GEM uses contiguous allocations")
+        }
+
+        fn flush(&self, addr: NonNull<u8>, size: usize) {
+            self.flush_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_flush_addr
+                .store(addr.as_ptr() as usize, Ordering::SeqCst);
+            self.last_flush_size.store(size, Ordering::SeqCst);
+            self.order_log
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v * 10 + 1))
+                .unwrap();
+        }
+
+        fn invalidate(&self, addr: NonNull<u8>, size: usize) {
+            self.invalidate_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_invalidate_addr
+                .store(addr.as_ptr() as usize, Ordering::SeqCst);
+            self.last_invalidate_size.store(size, Ordering::SeqCst);
+            self.order_log
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v * 10 + 2))
+                .unwrap();
+        }
+    }
+
+    fn noncoherent_sync_pool(bytes: usize, objects: usize) -> (GemPool, &'static SyncSpyOp) {
+        let op = alloc::boxed::Box::leak(alloc::boxed::Box::new(SyncSpyOp::default()));
+        let mut pool = GemPool::new(DeviceDma::new(
+            dma_api::DmaDeviceInfo::new(
+                dma_api::DmaDomainId::Direct,
+                dma_api::DmaCoherency::NonCoherent,
+                DmaConstraints::new(u64::MAX),
+            ),
+            op,
+        ));
+        pool.usage = Arc::new(GemUsage::new(bytes, objects));
+        (pool, op)
+    }
+
+    #[test]
+    fn prepare_sync_and_handle_cover_cache_policies_and_directions() {
+        let (mut pool, op) = noncoherent_sync_pool(64 * 4096, 16);
+        let owner = owner(64 * 4096, 16);
+
+        // NonCacheable, Cacheable, and WriteCombine owned buffers must all stay
+        // synchronized because ContiguousArray is normal cached RAM and card1
+        // maps PhysicalResolvedPageCapped without MappingFlags::UNCACHED.
+        for (idx, flags) in [0, RKNPU_MEM_CACHEABLE, RKNPU_MEM_WRITE_COMBINE]
+            .into_iter()
+            .enumerate()
+        {
+            let mut create_args = RknpuMemCreate {
+                flags,
+                size: 8192,
+                ..Default::default()
+            };
+            pool.create(&owner, &mut create_args).unwrap();
+            let base = create_args.obj_addr;
+
+            // Interior obj_addr + non-zero offset + explicit size via handle.
+            let sync_to_dev = RknpuMemSync {
+                flags: RKNPU_MEM_SYNC_TO_DEVICE,
+                reserved: 0,
+                obj_addr: base + 128,
+                offset: 64,
+                size: 512,
+            };
+            pool.prepare_sync_handle(create_args.handle, &sync_to_dev)
+                .unwrap()
+                .execute();
+            assert_eq!(op.flush_calls.load(Ordering::SeqCst), idx + 1);
+            assert_eq!(
+                op.last_flush_addr.load(Ordering::SeqCst),
+                (base + 192) as usize
+            );
+            assert_eq!(op.last_flush_size.load(Ordering::SeqCst), 512);
+
+            // size == 0 synchronizes the remainder from offset to end via address index.
+            let sync_from_dev = RknpuMemSync {
+                flags: RKNPU_MEM_SYNC_FROM_DEVICE,
+                reserved: 0,
+                obj_addr: base,
+                offset: 1024,
+                size: 0,
+            };
+            pool.prepare_sync(&sync_from_dev).unwrap().execute();
+            assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), idx + 1);
+            assert_eq!(
+                op.last_invalidate_addr.load(Ordering::SeqCst),
+                (base + 1024) as usize
+            );
+            assert_eq!(op.last_invalidate_size.load(Ordering::SeqCst), 8192 - 1024);
+        }
+
+        // Combined TO_DEVICE | FROM_DEVICE preserves flush-then-invalidate order.
+        let mut both_buf = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        pool.create(&owner, &mut both_buf).unwrap();
+        op.order_log.store(0, Ordering::SeqCst);
+        let both_sync = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE | RKNPU_MEM_SYNC_FROM_DEVICE,
+            reserved: 0,
+            obj_addr: both_buf.obj_addr,
+            offset: 0,
+            size: 256,
+        };
+        pool.prepare_sync_handle(both_buf.handle, &both_sync)
+            .unwrap()
+            .execute();
+        assert_eq!(op.order_log.load(Ordering::SeqCst), 12);
+
+        // Neither direction bit and exact-end 0-byte tail are validated no-ops.
+        let flush_before = op.flush_calls.load(Ordering::SeqCst);
+        let inv_before = op.invalidate_calls.load(Ordering::SeqCst);
+        for noop_sync in [
+            RknpuMemSync {
+                flags: 0,
+                reserved: 0,
+                obj_addr: both_buf.obj_addr,
+                offset: 0,
+                size: 4096,
+            },
+            RknpuMemSync {
+                flags: RKNPU_MEM_SYNC_TO_DEVICE | RKNPU_MEM_SYNC_FROM_DEVICE,
+                reserved: 0,
+                obj_addr: both_buf.obj_addr + 4095,
+                offset: 1,
+                size: 0,
+            },
+        ] {
+            pool.prepare_sync_handle(both_buf.handle, &noop_sync)
+                .unwrap()
+                .execute();
+        }
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), flush_before);
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), inv_before);
+    }
+
+    #[test]
+    fn prepare_sync_rejects_out_of_bounds_overflow_and_mismatched_handle() {
+        let (mut pool, _op) = noncoherent_sync_pool(32 * 4096, 8);
+        let owner = owner(32 * 4096, 8);
+
+        let mut a = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        let mut b = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        pool.create(&owner, &mut a).unwrap();
+        pool.create(&owner, &mut b).unwrap();
+
+        // Unknown handle and handle/address mismatch must fail with InvalidHandle.
+        let args_a = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: a.obj_addr,
+            offset: 0,
+            size: 64,
+        };
+        assert_eq!(
+            pool.prepare_sync_handle(0xdead_beef, &args_a).err(),
+            Some(RknpuError::InvalidHandle)
+        );
+        assert_eq!(
+            pool.prepare_sync_handle(b.handle, &args_a).err(),
+            Some(RknpuError::InvalidHandle)
+        );
+
+        // One byte past end of buffer is not owned by the handle.
+        let past_end_addr = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: a.obj_addr + 4096,
+            offset: 0,
+            size: 0,
+        };
+        assert_eq!(
+            pool.prepare_sync_handle(a.handle, &past_end_addr).err(),
+            Some(RknpuError::InvalidHandle)
+        );
+
+        // Out-of-bounds offset, size, and u64 overflow fail with InvalidParameter.
+        for bad in [
+            RknpuMemSync {
+                flags: RKNPU_MEM_SYNC_TO_DEVICE,
+                reserved: 0,
+                obj_addr: a.obj_addr,
+                offset: 4097,
+                size: 0,
+            },
+            RknpuMemSync {
+                flags: RKNPU_MEM_SYNC_TO_DEVICE,
+                reserved: 0,
+                obj_addr: a.obj_addr,
+                offset: 4000,
+                size: 97,
+            },
+            RknpuMemSync {
+                flags: RKNPU_MEM_SYNC_TO_DEVICE,
+                reserved: 0,
+                obj_addr: a.obj_addr + 1,
+                offset: u64::MAX,
+                size: 1,
+            },
+            RknpuMemSync {
+                flags: RKNPU_MEM_SYNC_TO_DEVICE,
+                reserved: 0,
+                obj_addr: a.obj_addr,
+                offset: 0,
+                size: u64::MAX,
+            },
+        ] {
+            assert_eq!(
+                pool.prepare_sync_handle(a.handle, &bad).err(),
+                Some(RknpuError::InvalidParameter)
+            );
+            assert_eq!(
+                pool.prepare_sync(&bad).err(),
+                Some(RknpuError::InvalidParameter)
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_sync_imported_is_validated_noop_and_survives_duplicate_destroy() {
+        let (mut pool, op) = noncoherent_sync_pool(16 * 4096, 8);
+        let retainer: Arc<dyn Any + Send + Sync> = Arc::new(());
+
+        // Two distinct imported handles sharing the exact same CPU range.
+        let h1 = pool.import(0x4000_0000, 0x2000_0000, 0x2000, 0, retainer.clone());
+        let h2 = pool.import(0x4000_0000, 0x2000_0000, 0x2000, 0, retainer.clone());
+        // A larger enclosing range plus an inner sub-range to test max_buffer_size pruning.
+        let outer = pool.import(0x5000_0000, 0x3000_0000, 0x8000, 0, retainer.clone());
+        let inner = pool.import(0x5000_2000, 0x3000_2000, 0x1000, 0, retainer);
+
+        let valid = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE | RKNPU_MEM_SYNC_FROM_DEVICE,
+            reserved: 0,
+            obj_addr: 0x2000_0100,
+            offset: 0x100,
+            size: 0x200,
+        };
+        pool.prepare_sync_handle(h1, &valid).unwrap().execute();
+        pool.prepare_sync(&valid).unwrap().execute();
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), 0);
+
+        // Out-of-bounds sync on an imported buffer is still rejected.
+        let oob = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: 0x2000_1000,
+            offset: 0x1000,
+            size: 1,
+        };
+        assert_eq!(
+            pool.prepare_sync_handle(h1, &oob).err(),
+            Some(RknpuError::InvalidParameter)
+        );
+        assert_eq!(
+            pool.prepare_sync(&oob).err(),
+            Some(RknpuError::InvalidParameter)
+        );
+
+        // Destroying one duplicate handle must leave the surviving handle resolvable.
+        pool.destroy(h1);
+        assert_eq!(
+            pool.prepare_sync_handle(h1, &valid).err(),
+            Some(RknpuError::InvalidHandle)
+        );
+        pool.prepare_sync_handle(h2, &valid).unwrap().execute();
+        pool.prepare_sync(&valid).unwrap().execute();
+
+        // Address past `inner` still resolves to enclosing `outer` before `outer` is destroyed.
+        let outer_tail = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: 0x3000_4000,
+            offset: 0,
+            size: 0x100,
+        };
+        pool.prepare_sync(&outer_tail).unwrap().execute();
+        pool.destroy(outer);
+        assert_eq!(
+            pool.prepare_sync(&outer_tail).err(),
+            Some(RknpuError::InvalidHandle)
+        );
+        assert_eq!(pool.max_buffer_size, 0x2000);
+        pool.destroy(inner);
+        pool.destroy(h2);
+        assert_eq!(pool.max_buffer_size, 0);
+        assert_eq!(
+            pool.prepare_sync(&valid).err(),
+            Some(RknpuError::InvalidHandle)
+        );
+    }
+
+    #[test]
+    fn prepared_sync_op_pins_owned_backing_across_destroy() {
+        let (mut pool, op) = noncoherent_sync_pool(4096, 1);
+        let owner = owner(4096, 1);
+        let mut args = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        pool.create(&owner, &mut args).unwrap();
+        let sync_args = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: args.obj_addr,
+            offset: 0,
+            size: 4096,
+        };
+
+        // Prepare sync while holding the pool, then destroy the handle before executing.
+        let sync_op = pool.prepare_sync_handle(args.handle, &sync_args).unwrap();
+        pool.destroy(args.handle);
+        assert!(pool.get_buffer_info(args.handle).is_none());
+        assert_eq!(op.live_bytes.load(Ordering::SeqCst), 4096);
+        assert_eq!(op.dealloc_calls.load(Ordering::SeqCst), 0);
+        // Quota stays charged while the in-flight sync retains the backing Arc.
+        let mut second = RknpuMemCreate {
+            size: 4096,
+            ..Default::default()
+        };
+        assert_eq!(
+            pool.create(&owner, &mut second),
+            Err(RknpuError::OutOfMemory)
+        );
+
+        sync_op.execute();
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(op.dealloc_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(op.live_bytes.load(Ordering::SeqCst), 0);
+        // Quota is immediately available once the in-flight sync drops.
+        pool.create(&owner, &mut second).unwrap();
     }
 }
