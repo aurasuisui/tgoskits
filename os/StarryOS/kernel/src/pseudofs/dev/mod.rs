@@ -76,12 +76,22 @@ static RANDOM_SEED_COUNTER: AtomicU64 = AtomicU64::new(0xa076_1d64_78bd_642f);
 
 static INITIAL_PTS_INSTANCE: OnceLock<Arc<tty::PtsInstance>> = OnceLock::new();
 
-#[cfg(any(feature = "sg2002", feature = "k230-kpu", feature = "vdpu383"))]
+#[cfg(any(
+    feature = "sg2002",
+    feature = "k230-kpu",
+    feature = "vdpu383",
+    feature = "rknpu"
+))]
 pub(super) struct IrqRegistration {
     handle: ax_runtime::hal::irq::IrqHandle,
 }
 
-#[cfg(any(feature = "sg2002", feature = "k230-kpu", feature = "vdpu383"))]
+#[cfg(any(
+    feature = "sg2002",
+    feature = "k230-kpu",
+    feature = "vdpu383",
+    feature = "rknpu"
+))]
 impl IrqRegistration {
     pub(super) const fn new(handle: ax_runtime::hal::irq::IrqHandle) -> Self {
         Self { handle }
@@ -92,7 +102,12 @@ impl IrqRegistration {
     }
 }
 
-#[cfg(any(feature = "sg2002", feature = "k230-kpu", feature = "vdpu383"))]
+#[cfg(any(
+    feature = "sg2002",
+    feature = "k230-kpu",
+    feature = "vdpu383",
+    feature = "rknpu"
+))]
 impl Drop for IrqRegistration {
     fn drop(&mut self) {
         let _ = ax_runtime::hal::irq::disable_irq(self.handle);
@@ -100,7 +115,12 @@ impl Drop for IrqRegistration {
     }
 }
 
-#[cfg(any(feature = "sg2002", feature = "k230-kpu", feature = "vdpu383"))]
+#[cfg(any(
+    feature = "sg2002",
+    feature = "k230-kpu",
+    feature = "vdpu383",
+    feature = "rknpu"
+))]
 pub(super) fn request_shared_disabled(
     irq: ax_runtime::hal::irq::IrqId,
     handler: impl FnMut(ax_runtime::hal::irq::IrqContext) -> ax_runtime::hal::irq::IrqReturn

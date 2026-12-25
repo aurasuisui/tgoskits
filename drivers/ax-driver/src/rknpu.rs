@@ -3,7 +3,8 @@ use core::{
     any::Any,
     cell::UnsafeCell,
     hint::spin_loop,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use ax_sync::RawSpinLock;
@@ -17,18 +18,18 @@ use rdrive::{
     register::ProbeFdt,
 };
 pub use rockchip_npu::{
-    GemBufferInfo, GemCachePolicy, GemOwner, RKNPU_CORE_AUTO_MASK, RKNPU_CORE0_MASK,
-    RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RKNPU_JOB_NONBLOCK, RKNPU_MAX_CORES, RknpuAction,
-    RknpuTask,
+    CoreCompletionWaiter, GemBufferInfo, GemCachePolicy, GemOwner, RKNPU_CORE_AUTO_MASK,
+    RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RKNPU_JOB_NONBLOCK, RKNPU_MAX_CORES,
+    RknpuAction, RknpuTask, SubmitDeadline,
     ioctrl::{RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit},
 };
 use rockchip_npu::{
     GemPool, GemSyncOp, Rknpu, RknpuConfig, RknpuData, RknpuError, RknpuType, core_mask_for_index,
-    ioctrl::submit_with_gate, normalize_core_mask_with_busy, registers::RknpuCore, run_action,
+    normalize_core_mask_with_busy, registers::RknpuCore, run_action, submit_with_waiter,
     supported_core_count,
 };
 
-use crate::mmio::iomap;
+use crate::{BindingIrq, binding_irq_from_named_fdt_interrupt, mmio::iomap};
 
 #[cfg(any(target_arch = "aarch64", test))]
 mod power;
@@ -49,6 +50,136 @@ const DEVICE_QUARANTINED: u8 = 1;
 const SHORT_SPIN_ITERS: u64 = 64;
 const SHORT_SPIN_WINDOW_NS: u64 = 50_000;
 const NANOS_PER_MILLISECOND: u64 = 1_000_000;
+
+/// Number of scheduler wait buckets: one per hardware core (`0..RKNPU_MAX_CORES`)
+/// plus one shared bucket for `RKNPU_CORE_AUTO_MASK` and multi-core requests.
+pub const SCHED_WAIT_BUCKETS: usize = RKNPU_MAX_CORES + 1;
+/// Bucket index for `RKNPU_CORE_AUTO_MASK` and multi-core requests.
+pub const SCHED_BUCKET_MULTI: usize = RKNPU_MAX_CORES;
+/// Bitmask addressing every scheduler wait bucket.
+pub const SCHED_ALL_BUCKETS_MASK: u32 = (1u32 << SCHED_WAIT_BUCKETS) - 1;
+
+/// Lock-free per-core MMIO virtual bases published once at probe for hard-IRQ ACK.
+static ACK_CORE_VADDR: [AtomicUsize; RKNPU_MAX_CORES] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+
+const fn sched_bucket_for_mask(normalized_req: u32) -> usize {
+    match normalized_req {
+        RKNPU_CORE0_MASK => 0,
+        RKNPU_CORE1_MASK => 1,
+        RKNPU_CORE2_MASK => 2,
+        _ => SCHED_BUCKET_MULTI,
+    }
+}
+
+const fn sched_wake_buckets_for_mask(core_mask: u32) -> u32 {
+    if core_mask == RKNPU_CORE_AUTO_MASK {
+        return SCHED_ALL_BUCKETS_MASK;
+    }
+    let mut buckets = 1u32 << SCHED_BUCKET_MULTI;
+    if core_mask & RKNPU_CORE0_MASK != 0 {
+        buckets |= 1u32 << 0;
+    }
+    if core_mask & RKNPU_CORE1_MASK != 0 {
+        buckets |= 1u32 << 1;
+    }
+    if core_mask & RKNPU_CORE2_MASK != 0 {
+        buckets |= 1u32 << 2;
+    }
+    buckets
+}
+
+/// OS-supplied blocking wait hooks for both scheduler queue contention and
+/// per-core hardware completion interrupts.
+pub trait SubmitWaiter: CoreCompletionWaiter {
+    /// Blocks the current task until either `ready()` returns `true` or the
+    /// monotonic clock reaches `deadline_ns`.
+    fn wait_scheduler(
+        &mut self,
+        bucket: usize,
+        deadline_ns: u64,
+        now_ns: u64,
+        ready: &dyn Fn() -> bool,
+    );
+
+    /// Fallback wait invoked only when no scheduler waker is registered on the
+    /// runtime (for polling callers or tests without a wait queue backend).
+    fn wait_scheduler_fallback(&mut self, spin_iters: u64, elapsed_ns: u64) {
+        let _ = (spin_iters, elapsed_ns);
+        spin_loop();
+    }
+}
+
+struct PollingSubmitWaiter<'a, F: FnMut()> {
+    on_yield: &'a mut F,
+}
+
+impl<F: FnMut()> CoreCompletionWaiter for PollingSubmitWaiter<'_, F> {
+    fn wait_for_cores(
+        &mut self,
+        _inflight_mask: u32,
+        _deadline: SubmitDeadline,
+        _now_ns: u64,
+        wait_iters: u64,
+    ) {
+        if wait_iters <= SHORT_SPIN_ITERS {
+            spin_loop();
+        } else {
+            (self.on_yield)();
+        }
+    }
+
+    fn wait_clear(&mut self, wait_iters: u64) {
+        if wait_iters <= SHORT_SPIN_ITERS {
+            spin_loop();
+        } else {
+            (self.on_yield)();
+        }
+    }
+}
+
+impl<F: FnMut()> SubmitWaiter for PollingSubmitWaiter<'_, F> {
+    fn wait_scheduler(
+        &mut self,
+        _bucket: usize,
+        _deadline_ns: u64,
+        _now_ns: u64,
+        _ready: &dyn Fn() -> bool,
+    ) {
+        (self.on_yield)();
+    }
+
+    fn wait_scheduler_fallback(&mut self, spin_iters: u64, elapsed_ns: u64) {
+        if spin_iters <= SHORT_SPIN_ITERS && elapsed_ns < SHORT_SPIN_WINDOW_NS {
+            spin_loop();
+        } else {
+            (self.on_yield)();
+        }
+    }
+}
+
+#[derive(Clone)]
+enum SchedWaker {
+    Static(fn(u32)),
+    #[cfg(test)]
+    Dynamic(Arc<dyn Fn(u32) + Send + Sync>),
+}
+
+impl SchedWaker {
+    fn wake(&self, bucket_mask: u32) {
+        if bucket_mask == 0 {
+            return;
+        }
+        match self {
+            Self::Static(f) => f(bucket_mask),
+            #[cfg(test)]
+            Self::Dynamic(f) => f(bucket_mask),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -269,6 +400,7 @@ struct CoreSchedulerState {
     next_waiter_id: u64,
     waiters: VecDeque<WaiterEntry>,
     reservation_epochs: [Option<u64>; RKNPU_MAX_CORES],
+    waker: Option<SchedWaker>,
 }
 
 impl CoreSchedulerState {
@@ -279,6 +411,7 @@ impl CoreSchedulerState {
             next_waiter_id: 1,
             waiters: VecDeque::new(),
             reservation_epochs: [None; RKNPU_MAX_CORES],
+            waker: None,
         }
     }
 
@@ -290,14 +423,17 @@ impl CoreSchedulerState {
         }
     }
 
-    fn drop_stale_reservations(&mut self, epoch: u64) {
+    fn drop_stale_reservations(&mut self, epoch: u64) -> u32 {
+        let mut cleared = 0u32;
         for (core_idx, reservation) in self.reservation_epochs.iter_mut().enumerate() {
             let bit = core_mask_for_index(core_idx);
             if reservation.is_some_and(|old| old != epoch) {
                 self.busy_mask &= !bit;
                 *reservation = None;
+                cleared |= bit;
             }
         }
+        cleared
     }
 
     fn finish_reservation(&mut self, mask: u32, epoch: u64) {
@@ -339,9 +475,11 @@ struct RknpuRuntime {
     user_submit_supported: bool,
     iommu_enabled: bool,
     supported_mask: u32,
+    binding_irqs: [Option<BindingIrq>; RKNPU_MAX_CORES],
     state: AtomicU8,
     gem: RawSpinLock<GemPool>,
     scheduler: RawSpinLock<CoreSchedulerState>,
+    sched_seq: [AtomicU64; SCHED_WAIT_BUCKETS],
     core_slots: Vec<CoreSlot>,
     resets: Vec<Box<dyn ResetControl>>,
     telemetry: TelemetryCounters,
@@ -358,16 +496,18 @@ impl DriverGeneric for RknpuDevice {
 }
 
 struct WaiterGuard<'a> {
-    scheduler: &'a RawSpinLock<CoreSchedulerState>,
+    runtime: &'a RknpuRuntime,
     waiter_id: u64,
+    requested_mask: u32,
     armed: bool,
 }
 
 impl<'a> WaiterGuard<'a> {
-    fn new(scheduler: &'a RawSpinLock<CoreSchedulerState>, waiter_id: u64) -> Self {
+    fn new(runtime: &'a RknpuRuntime, waiter_id: u64, requested_mask: u32) -> Self {
         Self {
-            scheduler,
+            runtime,
             waiter_id,
+            requested_mask,
             armed: true,
         }
     }
@@ -382,9 +522,23 @@ impl Drop for WaiterGuard<'_> {
         if !self.armed {
             return;
         }
-        let mut sched = self.scheduler.lock();
-        if let Some(pos) = sched.waiters.iter().position(|w| w.id == self.waiter_id) {
-            sched.waiters.remove(pos);
+        let wake = {
+            let mut sched = self.runtime.scheduler.lock();
+            if let Some(pos) = sched.waiters.iter().position(|w| w.id == self.waiter_id) {
+                sched.waiters.remove(pos);
+                if !sched.waiters.is_empty() {
+                    let buckets = sched_wake_buckets_for_mask(self.requested_mask);
+                    self.runtime.bump_sched_seq(buckets);
+                    sched.waker.clone().map(|w| (w, buckets))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((waker, buckets)) = wake {
+            waker.wake(buckets);
         }
     }
 }
@@ -424,9 +578,15 @@ impl Drop for CoreLease<'_> {
                 slot.in_use.store(false, Ordering::Release);
             }
         }
-        {
+        let buckets = sched_wake_buckets_for_mask(self.acquired_mask);
+        let waker = {
             let mut sched = self.runtime.scheduler.lock();
             sched.busy_mask &= !self.acquired_mask;
+            self.runtime.bump_sched_seq(buckets);
+            sched.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker.wake(buckets);
         }
         self.runtime
             .telemetry
@@ -435,7 +595,16 @@ impl Drop for CoreLease<'_> {
 }
 
 impl RknpuRuntime {
+    #[cfg(test)]
     fn from_rknpu(npu: Rknpu, resets: Vec<Box<dyn ResetControl>>) -> Result<Self, Error> {
+        Self::from_rknpu_with_irqs(npu, resets, [None, None, None])
+    }
+
+    fn from_rknpu_with_irqs(
+        npu: Rknpu,
+        resets: Vec<Box<dyn ResetControl>>,
+        binding_irqs: [Option<BindingIrq>; RKNPU_MAX_CORES],
+    ) -> Result<Self, Error> {
         let hw_version = npu.get_hw_version();
         let user_submit_supported = npu.user_submit_supported();
         let parts = npu.into_parts();
@@ -459,18 +628,64 @@ impl RknpuRuntime {
             rknpu_type: parts.config.rknpu_type,
             hw_version,
             supported_mask: parts.data.core_mask,
+            binding_irqs,
             data: parts.data,
             user_submit_supported,
             iommu_enabled: parts.iommu_enabled,
             state: AtomicU8::new(DEVICE_OPERATIONAL),
             gem: RawSpinLock::new(parts.gem),
             scheduler: RawSpinLock::new(CoreSchedulerState::new()),
+            sched_seq: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
             core_slots,
             resets,
             #[cfg(any(target_arch = "aarch64", test))]
             meter: None,
             telemetry: TelemetryCounters::new(),
         })
+    }
+
+    fn bump_sched_seq(&self, bucket_mask: u32) {
+        for (idx, seq) in self.sched_seq.iter().enumerate() {
+            if bucket_mask & (1u32 << idx) != 0 {
+                seq.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    fn set_sched_waker(&self, waker: SchedWaker) {
+        {
+            let mut sched = self.scheduler.lock();
+            sched.waker = Some(waker.clone());
+            self.bump_sched_seq(SCHED_ALL_BUCKETS_MASK);
+        }
+        waker.wake(SCHED_ALL_BUCKETS_MASK);
+    }
+
+    #[cfg(any(target_arch = "aarch64", test))]
+    fn notify_all_waiters(&self) {
+        let waker = {
+            let sched = self.scheduler.lock();
+            self.bump_sched_seq(SCHED_ALL_BUCKETS_MASK);
+            sched.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker.wake(SCHED_ALL_BUCKETS_MASK);
+        }
+    }
+
+    #[cfg(any(target_arch = "aarch64", test))]
+    fn attach_meter(self: &Arc<Self>, meter: &Arc<power::Meter>) {
+        let weak = Arc::downgrade(self);
+        meter.set_state_change_hook(Arc::new(move || {
+            if let Some(runtime) = weak.upgrade() {
+                runtime.notify_all_waiters();
+            }
+        }));
     }
 
     fn device_state(&self) -> DeviceState {
@@ -485,11 +700,24 @@ impl RknpuRuntime {
         self.device_state().ensure_operational()
     }
 
-    fn quarantine(&self) {
+    fn quarantine_locked(&self, sched: &CoreSchedulerState) -> Option<SchedWaker> {
         self.state.store(DEVICE_QUARANTINED, Ordering::Release);
         #[cfg(any(target_arch = "aarch64", test))]
         if let Some(meter) = &self.meter {
             meter.quarantine();
+        }
+        self.bump_sched_seq(SCHED_ALL_BUCKETS_MASK);
+        sched.waker.clone()
+    }
+
+    #[cfg(test)]
+    fn quarantine(&self) {
+        let waker = {
+            let sched = self.scheduler.lock();
+            self.quarantine_locked(&sched)
+        };
+        if let Some(waker) = waker {
+            waker.wake(SCHED_ALL_BUCKETS_MASK);
         }
     }
 
@@ -517,6 +745,7 @@ impl RknpuRuntime {
         Ok(0)
     }
 
+    #[cfg(test)]
     fn try_claim_locked(
         &self,
         sched: &mut CoreSchedulerState,
@@ -524,20 +753,40 @@ impl RknpuRuntime {
         my_waiter_id: Option<u64>,
         epoch: u64,
     ) -> Option<u32> {
+        let mut ignored = 0u32;
+        self.try_claim_locked_with_wake(sched, normalized_req, my_waiter_id, epoch, &mut ignored)
+    }
+
+    fn try_claim_locked_with_wake(
+        &self,
+        sched: &mut CoreSchedulerState,
+        normalized_req: u32,
+        my_waiter_id: Option<u64>,
+        epoch: u64,
+        extra_wake_buckets: &mut u32,
+    ) -> Option<u32> {
         // All enqueues pass here first, so obsolete entries form a prefix.
         // A stalled waiter must not reserve a fixed mask or an AUTO slot.
+        let mut popped_stale = false;
         while sched
             .waiters
             .front()
             .is_some_and(|w| w.suspension_epoch != epoch)
         {
             sched.waiters.pop_front();
+            popped_stale = true;
+        }
+        if popped_stale && !sched.waiters.is_empty() {
+            *extra_wake_buckets |= SCHED_ALL_BUCKETS_MASK;
         }
         // A thread may have reserved cores and been preempted before
         // build_lease(). Power failure and recovery advance the epoch: such a
         // reservation is stale and must not block fresh requests. Do not touch
         // active leases (which have no reservation_epochs entry).
-        sched.drop_stale_reservations(epoch);
+        let cleared = sched.drop_stale_reservations(epoch);
+        if cleared != 0 {
+            *extra_wake_buckets |= sched_wake_buckets_for_mask(cleared);
+        }
         let mut ahead_fixed_mask = 0u32;
         let mut ahead_auto_count = 0usize;
         for waiter in &sched.waiters {
@@ -621,6 +870,13 @@ impl RknpuRuntime {
                 Ok(execution) => Some(execution),
                 Err(error) => {
                     sched.release_reservation(acquired_mask, epoch);
+                    let buckets = sched_wake_buckets_for_mask(acquired_mask);
+                    self.bump_sched_seq(buckets);
+                    let waker = sched.waker.clone();
+                    drop(sched);
+                    if let Some(waker) = waker {
+                        waker.wake(buckets);
+                    }
                     return Err(error);
                 }
             },
@@ -670,6 +926,7 @@ impl RknpuRuntime {
         )
     }
 
+    #[cfg(test)]
     fn acquire_measured<'a>(
         &'a self,
         requested_mask: u32,
@@ -679,19 +936,65 @@ impl RknpuRuntime {
         on_yield: &mut impl FnMut(),
         metrics: &mut Admission,
     ) -> Result<CoreLease<'a>, Error> {
+        let mut waiter = PollingSubmitWaiter { on_yield };
+        self.acquire_measured_with_waiter(
+            requested_mask,
+            nonblock,
+            timeout_ms,
+            clock,
+            &mut waiter,
+            metrics,
+        )
+    }
+
+    fn acquire_measured_with_waiter<'a>(
+        &'a self,
+        requested_mask: u32,
+        nonblock: bool,
+        timeout_ms: u32,
+        clock: fn() -> u64,
+        waiter: &mut impl SubmitWaiter,
+        metrics: &mut Admission,
+    ) -> Result<CoreLease<'a>, Error> {
         self.ensure_operational()?;
         let normalized_req = self.normalize_requested_mask(requested_mask)?;
 
-        let (waiter_id, epoch) = {
+        let (waiter_id, epoch, fast_extra_wake) = {
             let mut sched = self.scheduler.lock();
             let epoch = self.admission_epoch()?;
-            if let Some(acquired) = self.try_claim_locked(&mut sched, normalized_req, None, epoch) {
+            let mut extra_wake_buckets = 0u32;
+            if let Some(acquired) = self.try_claim_locked_with_wake(
+                &mut sched,
+                normalized_req,
+                None,
+                epoch,
+                &mut extra_wake_buckets,
+            ) {
                 let busy_after = sched.busy_mask;
+                let extra_wake = if extra_wake_buckets != 0 {
+                    self.bump_sched_seq(extra_wake_buckets);
+                    sched.waker.clone().map(|w| (w, extra_wake_buckets))
+                } else {
+                    None
+                };
                 drop(sched);
+                if let Some((waker, buckets)) = extra_wake {
+                    waker.wake(buckets);
+                }
                 return self.build_lease(acquired, busy_after, epoch, clock);
             }
+            let extra_wake = if extra_wake_buckets != 0 {
+                self.bump_sched_seq(extra_wake_buckets);
+                sched.waker.clone().map(|w| (w, extra_wake_buckets))
+            } else {
+                None
+            };
             if nonblock {
                 self.telemetry.busy_rejects.fetch_add(1, Ordering::Relaxed);
+                drop(sched);
+                if let Some((waker, buckets)) = extra_wake {
+                    waker.wake(buckets);
+                }
                 return Err(Error::Busy);
             }
             self.telemetry
@@ -704,11 +1007,15 @@ impl RknpuRuntime {
                 requested_mask: normalized_req,
                 suspension_epoch: epoch,
             });
-            (id, epoch)
+            (id, epoch, extra_wake)
         };
+        if let Some((waker, buckets)) = fast_extra_wake {
+            waker.wake(buckets);
+        }
 
         metrics.queued = true;
-        let mut guard = WaiterGuard::new(&self.scheduler, waiter_id);
+        let mut guard = WaiterGuard::new(self, waiter_id, normalized_req);
+        let bucket = sched_bucket_for_mask(normalized_req);
         let wait_start_ns = clock();
         let deadline_ns = wait_start_ns
             .saturating_add(u64::from(timeout_ms).saturating_mul(NANOS_PER_MILLISECOND));
@@ -716,7 +1023,7 @@ impl RknpuRuntime {
 
         let result = (|| -> Result<CoreLease<'a>, Error> {
             loop {
-                let now_ns = {
+                let (observed_seq, has_waker, now_ns, extra_wake) = {
                     let mut sched = self.scheduler.lock();
                     let now = clock();
                     metrics.wait_ns = now.saturating_sub(wait_start_ns);
@@ -727,26 +1034,58 @@ impl RknpuRuntime {
                         metrics.queue_timeout = true;
                         return Err(Error::TimedOut);
                     }
-                    if let Some(acquired) =
-                        self.try_claim_locked(&mut sched, normalized_req, Some(waiter_id), epoch)
-                    {
+                    let mut extra_wake_buckets = 0u32;
+                    if let Some(acquired) = self.try_claim_locked_with_wake(
+                        &mut sched,
+                        normalized_req,
+                        Some(waiter_id),
+                        epoch,
+                        &mut extra_wake_buckets,
+                    ) {
                         if let Some(pos) = sched.waiters.iter().position(|w| w.id == waiter_id) {
                             sched.waiters.remove(pos);
                         }
+                        if normalized_req == RKNPU_CORE_AUTO_MASK && !sched.waiters.is_empty() {
+                            extra_wake_buckets |= SCHED_ALL_BUCKETS_MASK;
+                        }
                         let busy_after = sched.busy_mask;
+                        let extra_wake = if extra_wake_buckets != 0 {
+                            self.bump_sched_seq(extra_wake_buckets);
+                            sched.waker.clone().map(|w| (w, extra_wake_buckets))
+                        } else {
+                            None
+                        };
                         guard.disarm();
                         drop(sched);
+                        if let Some((waker, buckets)) = extra_wake {
+                            waker.wake(buckets);
+                        }
                         return self.build_lease(acquired, busy_after, epoch, clock);
                     }
-                    now
+                    let extra_wake = if extra_wake_buckets != 0 {
+                        self.bump_sched_seq(extra_wake_buckets);
+                        sched.waker.clone().map(|w| (w, extra_wake_buckets))
+                    } else {
+                        None
+                    };
+                    (
+                        self.sched_seq[bucket].load(Ordering::Acquire),
+                        sched.waker.is_some(),
+                        now,
+                        extra_wake,
+                    )
                 };
-                spin_iters = spin_iters.saturating_add(1);
-                if spin_iters <= SHORT_SPIN_ITERS
-                    && now_ns.saturating_sub(wait_start_ns) < SHORT_SPIN_WINDOW_NS
-                {
-                    spin_loop();
+                if let Some((waker, buckets)) = extra_wake {
+                    waker.wake(buckets);
+                }
+                if has_waker {
+                    waiter.wait_scheduler(bucket, deadline_ns, now_ns, &|| {
+                        self.sched_seq[bucket].load(Ordering::Acquire) != observed_seq
+                    });
                 } else {
-                    on_yield();
+                    spin_iters = spin_iters.saturating_add(1);
+                    waiter
+                        .wait_scheduler_fallback(spin_iters, now_ns.saturating_sub(wait_start_ns));
                 }
             }
         })();
@@ -765,16 +1104,23 @@ impl RknpuRuntime {
     // Quarantine is terminal for this runtime, including after successful
     // reset writes: CRU acknowledgements cannot prove that DMA has stopped.
     fn recover_fault(&self, lease: &CoreLease<'_>) -> Result<(), Error> {
-        {
+        let (shared_busy, waker) = {
             let sched = self.scheduler.lock();
             self.ensure_operational()?;
-            self.quarantine();
-            if sched.busy_mask != lease.acquired_mask {
+            let waker = self.quarantine_locked(&sched);
+            let shared_busy = sched.busy_mask != lease.acquired_mask;
+            if shared_busy {
                 self.telemetry
                     .shared_reset_skips
                     .fetch_add(1, Ordering::Relaxed);
-                return Err(Error::Quarantined);
             }
+            (shared_busy, waker)
+        };
+        if let Some(waker) = waker {
+            waker.wake(SCHED_ALL_BUCKETS_MASK);
+        }
+        if shared_busy {
+            return Err(Error::Quarantined);
         }
 
         // Best-effort containment only. Validate the complete set before
@@ -863,39 +1209,53 @@ impl RknpuRuntime {
         on_yield: &mut impl FnMut(),
         metrics: &mut Admission,
     ) -> Result<(), Error> {
+        let mut waiter = PollingSubmitWaiter { on_yield };
+        self.submit_measured_with_waiter(
+            args,
+            tasks,
+            require_user_submit,
+            clock,
+            &mut waiter,
+            metrics,
+        )
+    }
+
+    fn submit_measured_with_waiter(
+        &self,
+        args: &mut RknpuSubmit,
+        tasks: &mut [RknpuTask],
+        require_user_submit: bool,
+        clock: fn() -> u64,
+        waiter: &mut impl SubmitWaiter,
+        metrics: &mut Admission,
+    ) -> Result<(), Error> {
         self.ensure_operational()?;
         if require_user_submit && !self.user_submit_supported {
             return Err(Error::NotSupported);
         }
 
         let nonblock = (args.flags & RKNPU_JOB_NONBLOCK) != 0;
-        let mut lease = self.acquire_measured(
+        let mut lease = self.acquire_measured_with_waiter(
             args.core_mask,
             nonblock,
             args.timeout,
             clock,
-            on_yield,
+            waiter,
             metrics,
         )?;
         let acquired_mask = lease.acquired_mask;
         let mut core_refs = lease.cores_mut();
         let mut clock_fn = clock;
-        let mut wait_hook = |iters: u64| {
-            if iters <= SHORT_SPIN_ITERS {
-                spin_loop();
-            } else {
-                on_yield();
-            }
-        };
 
-        match submit_with_gate(
+        match submit_with_waiter(
             &self.data,
             acquired_mask,
             &mut core_refs,
             args,
             tasks,
             &mut clock_fn,
-            (&mut wait_hook, || self.start_guard()),
+            waiter,
+            || self.start_guard(),
         ) {
             Ok(()) => {
                 self.telemetry.record_completion(acquired_mask);
@@ -963,7 +1323,22 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let regs = info.node.regs();
 
     let config = RknpuConfig { rknpu_type };
-    let expected_cores = supported_core_count(RknpuData::new(rknpu_type).core_mask);
+    let rknpu_data = RknpuData::new(rknpu_type);
+    let expected_cores = supported_core_count(rknpu_data.core_mask);
+
+    let mut binding_irqs: [Option<BindingIrq>; RKNPU_MAX_CORES] = [None, None, None];
+    for (core_idx, irq_spec) in rknpu_data.irqs.iter().enumerate().take(RKNPU_MAX_CORES) {
+        match binding_irq_from_named_fdt_interrupt(&info.node, irq_spec.name) {
+            Ok(irq) => binding_irqs[core_idx] = irq,
+            Err(err) => {
+                warn!(
+                    "RKNPU ({rknpu_type:?}) core {core_idx} IRQ {} unavailable ({err}); falling \
+                     back to polling",
+                    irq_spec.name
+                );
+            }
+        }
+    }
 
     let mut base_regs = Vec::new();
     let page_size = 0x1000;
@@ -1008,11 +1383,13 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         }
         info!("RK3576 NPU hardware version {version:#x}");
     }
-    let runtime = RknpuRuntime::from_rknpu(core, reset_controls).map_err(|error| {
-        OnProbeError::other(format!(
-            "failed to build {rknpu_type:?} NPU runtime: {error}"
-        ))
-    })?;
+    let runtime = RknpuRuntime::from_rknpu_with_irqs(core, reset_controls, binding_irqs).map_err(
+        |error| {
+            OnProbeError::other(format!(
+                "failed to build {rknpu_type:?} NPU runtime: {error}"
+            ))
+        },
+    )?;
     #[cfg(target_arch = "aarch64")]
     let runtime = {
         let mut runtime = runtime;
@@ -1022,9 +1399,20 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         }
         runtime
     };
-    plat_dev.register(RknpuDevice {
-        runtime: Arc::new(runtime),
-    });
+    let runtime = Arc::new(runtime);
+    #[cfg(target_arch = "aarch64")]
+    if let Some(meter) = &runtime.meter {
+        runtime.attach_meter(meter);
+    }
+    for (core_idx, slot) in ACK_CORE_VADDR.iter().enumerate() {
+        let addr = if core_idx < expected_cores {
+            base_regs[core_idx].as_ptr() as usize
+        } else {
+            0
+        };
+        slot.store(addr, Ordering::Release);
+    }
+    plat_dev.register(RknpuDevice { runtime });
     info!("NPU ({rknpu_type:?}, {expected_cores} cores) registered successfully");
     Ok(())
 }
@@ -1117,6 +1505,39 @@ pub fn is_available() -> bool {
     rdrive::get_one::<RknpuDevice>().is_some()
 }
 
+/// Returns the discovered per-core FDT interrupt bindings for the registered
+/// RKNPU device (`[None; RKNPU_MAX_CORES]` when absent or polling-only).
+pub fn binding_irqs() -> [Option<BindingIrq>; RKNPU_MAX_CORES] {
+    let Ok(runtime) = get_runtime() else {
+        return [None, None, None];
+    };
+    runtime.binding_irqs.clone()
+}
+
+/// Acknowledges and clears pending completion interrupts for `core_idx` in
+/// lock-free hard-IRQ context.
+///
+/// Returns `Some(raw_status)` when hardware asserted `PC_INTERRUPT_STATUS`, or
+/// `None` when no interrupt bit is pending (shared-IRQ safe).
+pub fn ack_irq_from_isr(core_idx: usize) -> Option<u32> {
+    let vaddr = ACK_CORE_VADDR.get(core_idx)?.load(Ordering::Acquire);
+    let base = NonNull::new(vaddr as *mut u8)?;
+    // SAFETY: `vaddr` is published once at probe from a permanently mapped core
+    // MMIO aperture; `RknpuCore::ack_interrupt` performs only volatile MMIO
+    // reads/writes with barriers and takes no locks.
+    let core = unsafe { RknpuCore::new(base) };
+    core.ack_interrupt()
+}
+
+/// Registers the OS scheduler bucket waker invoked (outside all driver spin
+/// locks) whenever leased cores release, queued waiters exit, quarantine
+/// triggers, or power admission state changes.
+pub fn register_scheduler_waker(waker: fn(u32)) -> Result<(), Error> {
+    let runtime = get_runtime()?;
+    runtime.set_sched_waker(SchedWaker::Static(waker));
+    Ok(())
+}
+
 pub fn telemetry_snapshot() -> Option<TelemetrySnapshot> {
     get_runtime()
         .ok()
@@ -1191,6 +1612,29 @@ pub unsafe fn submit_rawio_measured(
         false,
         axklib::time::monotonic_nanos,
         on_yield,
+        metrics,
+    )
+}
+
+/// Submit a task snapshot for raw DMA execution using blocking scheduler and
+/// hardware-IRQ completion wait hooks so contending and in-flight streams sleep
+/// without CPU spin-waiting.
+///
+/// # Safety
+/// Same permissions and buffer lifetime requirements as [`submit_rawio`].
+pub unsafe fn submit_rawio_blocking(
+    args: &mut RknpuSubmit,
+    tasks: &mut [RknpuTask],
+    waiter: &mut impl SubmitWaiter,
+    metrics: &mut Admission,
+) -> Result<(), Error> {
+    *metrics = Admission::default();
+    get_runtime()?.submit_measured_with_waiter(
+        args,
+        tasks,
+        false,
+        axklib::time::monotonic_nanos,
+        waiter,
         metrics,
     )
 }
@@ -1417,7 +1861,7 @@ mod tests {
         )
     }
 
-    fn test_clock_nanos() -> u64 {
+    pub(super) fn test_clock_nanos() -> u64 {
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         let start = START.get_or_init(Instant::now);
         start.elapsed().as_nanos() as u64
@@ -2912,5 +3356,644 @@ mod tests {
         assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), 1);
         assert_eq!(op.dealloc_calls.load(Ordering::SeqCst), 1);
         assert_eq!(op.live_bytes.load(Ordering::SeqCst), 0);
+    }
+
+    pub(super) struct MockBlockingEnv {
+        sched_buckets: [(std::sync::Mutex<u64>, std::sync::Condvar); SCHED_WAIT_BUCKETS],
+        sched_wake_counts: [AtomicU64; SCHED_WAIT_BUCKETS],
+        irq_cells: [(std::sync::Mutex<u32>, std::sync::Condvar); RKNPU_MAX_CORES],
+        irq_enabled: [AtomicBool; RKNPU_MAX_CORES],
+        irq_events: [AtomicU64; RKNPU_MAX_CORES],
+        sched_wait_calls: AtomicU64,
+        irq_wait_calls: AtomicU64,
+        fallback_calls: AtomicU64,
+    }
+
+    impl MockBlockingEnv {
+        pub(super) fn new(irq_enabled: [bool; RKNPU_MAX_CORES]) -> StdArc<Self> {
+            StdArc::new(Self {
+                sched_buckets: core::array::from_fn(|_| {
+                    (std::sync::Mutex::new(0u64), std::sync::Condvar::new())
+                }),
+                sched_wake_counts: core::array::from_fn(|_| AtomicU64::new(0)),
+                irq_cells: core::array::from_fn(|_| {
+                    (std::sync::Mutex::new(0u32), std::sync::Condvar::new())
+                }),
+                irq_enabled: irq_enabled.map(AtomicBool::new),
+                irq_events: core::array::from_fn(|_| AtomicU64::new(0)),
+                sched_wait_calls: AtomicU64::new(0),
+                irq_wait_calls: AtomicU64::new(0),
+                fallback_calls: AtomicU64::new(0),
+            })
+        }
+
+        pub(super) fn install_waker(self: &StdArc<Self>, rt: &RknpuRuntime) {
+            let env = self.clone();
+            rt.set_sched_waker(SchedWaker::Dynamic(Arc::new(move |bucket_mask| {
+                env.wake_buckets(bucket_mask);
+            })));
+        }
+
+        fn wake_buckets(&self, bucket_mask: u32) {
+            for (idx, (mu, cv)) in self.sched_buckets.iter().enumerate() {
+                if bucket_mask & (1u32 << idx) != 0 {
+                    let mut generation = mu.lock().unwrap();
+                    *generation = generation.wrapping_add(1);
+                    self.sched_wake_counts[idx].fetch_add(1, Ordering::Relaxed);
+                    cv.notify_all();
+                }
+            }
+        }
+
+        fn deliver_irq(&self, core_idx: usize, raw_status: u32) {
+            let (mu, cv) = &self.irq_cells[core_idx];
+            let mut status = mu.lock().unwrap();
+            *status |= raw_status;
+            self.irq_events[core_idx].fetch_add(1, Ordering::Relaxed);
+            cv.notify_all();
+        }
+
+        pub(super) fn waiter(self: &StdArc<Self>) -> MockBlockingWaiter {
+            MockBlockingWaiter { env: self.clone() }
+        }
+    }
+
+    pub(super) struct MockBlockingWaiter {
+        env: StdArc<MockBlockingEnv>,
+    }
+
+    impl CoreCompletionWaiter for MockBlockingWaiter {
+        fn core_irq_enabled(&self, core_idx: usize) -> bool {
+            self.env
+                .irq_enabled
+                .get(core_idx)
+                .is_some_and(|enabled| enabled.load(Ordering::Acquire))
+        }
+
+        fn before_core_launch(&mut self, core_idx: usize) {
+            if let Some((mu, _)) = self.env.irq_cells.get(core_idx) {
+                *mu.lock().unwrap() = 0;
+            }
+        }
+
+        fn take_irq_status(&mut self, core_idx: usize) -> u32 {
+            self.env
+                .irq_cells
+                .get(core_idx)
+                .map_or(0, |(mu, _)| core::mem::replace(&mut *mu.lock().unwrap(), 0))
+        }
+
+        fn wait_for_cores(
+            &mut self,
+            inflight_mask: u32,
+            deadline: SubmitDeadline,
+            _now_ns: u64,
+            _wait_iters: u64,
+        ) {
+            self.env.irq_wait_calls.fetch_add(1, Ordering::Relaxed);
+            // Pick first inflight core's condvar or wait in small bounded slices
+            // across multiple cores if more than one core is inflight.
+            let active: Vec<usize> = (0..RKNPU_MAX_CORES)
+                .filter(|&c| inflight_mask & core_mask_for_index(c) != 0)
+                .collect();
+            if active.is_empty() {
+                return;
+            }
+            let now = test_clock_nanos();
+            let remaining_ns = deadline.expires_at_ns().saturating_sub(now);
+            if remaining_ns == 0 {
+                return;
+            }
+            if active.len() == 1 {
+                let (mu, cv) = &self.env.irq_cells[active[0]];
+                let guard = mu.lock().unwrap();
+                if *guard == 0 {
+                    let _ = cv
+                        .wait_timeout(guard, Duration::from_nanos(remaining_ns))
+                        .unwrap();
+                }
+            } else {
+                // Multi-core wait: check all active cores, then block briefly on
+                // the first active core until any core delivers or deadline hits.
+                let slice = Duration::from_nanos(remaining_ns).min(Duration::from_millis(2));
+                let (mu, cv) = &self.env.irq_cells[active[0]];
+                let guard = mu.lock().unwrap();
+                let any_ready = *guard != 0
+                    || active[1..]
+                        .iter()
+                        .any(|&c| *self.env.irq_cells[c].0.lock().unwrap() != 0);
+                if !any_ready {
+                    let _ = cv.wait_timeout(guard, slice).unwrap();
+                }
+            }
+        }
+
+        fn wait_clear(&mut self, _wait_iters: u64) {
+            self.env.fallback_calls.fetch_add(1, Ordering::Relaxed);
+            thread::yield_now();
+        }
+    }
+
+    impl SubmitWaiter for MockBlockingWaiter {
+        fn wait_scheduler(
+            &mut self,
+            bucket: usize,
+            deadline_ns: u64,
+            _now_ns: u64,
+            ready: &dyn Fn() -> bool,
+        ) {
+            self.env.sched_wait_calls.fetch_add(1, Ordering::Relaxed);
+            let (mu, cv) = &self.env.sched_buckets[bucket];
+            let mut guard = mu.lock().unwrap();
+            loop {
+                if ready() {
+                    return;
+                }
+                let now = test_clock_nanos();
+                let remaining_ns = deadline_ns.saturating_sub(now);
+                if remaining_ns == 0 {
+                    return;
+                }
+                let (next_guard, timeout) = cv
+                    .wait_timeout(guard, Duration::from_nanos(remaining_ns))
+                    .unwrap();
+                guard = next_guard;
+                if timeout.timed_out() {
+                    return;
+                }
+            }
+        }
+
+        fn wait_scheduler_fallback(&mut self, _spin_iters: u64, _elapsed_ns: u64) {
+            self.env.fallback_calls.fetch_add(1, Ordering::Relaxed);
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn blocking_multistream_concurrency_eliminates_spin_waiting_and_isolates_core_buckets() {
+        let (rt, pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let env = MockBlockingEnv::new([true, true, false]);
+        env.install_waker(&rt);
+
+        let page0_ptr = &*pages[0] as *const MockMmioPage as usize;
+        let page1_ptr = &*pages[1] as *const MockMmioPage as usize;
+        let stop = StdArc::new(AtomicBool::new(false));
+
+        // Background simulated hardware + ISR thread for both cores: detects
+        // launched jobs via `PC_INTERRUPT_MASK != 0`, delays 2 ms, clears mock
+        // mask and delivers the completion IRQ via `env.deliver_irq`.
+        let isr_stop = stop.clone();
+        let isr_env = env.clone();
+        let isr_thread = thread::spawn(move || {
+            let mut armed_at: [Option<Instant>; 2] = [None, None];
+            while !isr_stop.load(Ordering::Acquire) {
+                for (core_idx, ptr) in [(0usize, page0_ptr), (1usize, page1_ptr)] {
+                    let page = unsafe { &*(ptr as *const MockMmioPage) };
+                    if page.interrupt_mask() != 0 {
+                        let since = *armed_at[core_idx].get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_millis(2) {
+                            // Clear mock interrupt_mask so next job re-arms cleanly.
+                            page.0[0x20 / 4].store(0, Ordering::Release);
+                            armed_at[core_idx] = None;
+                            isr_env.deliver_irq(core_idx, 0x1);
+                        }
+                    } else {
+                        armed_at[core_idx] = None;
+                    }
+                }
+                thread::sleep(Duration::from_micros(200));
+            }
+        });
+
+        // Launch 4 concurrent streams (2 pinned to CORE0, 2 pinned to CORE1),
+        // 6 frames each = 24 total submits.
+        let start_barrier = StdArc::new(Barrier::new(4));
+        let mut workers = Vec::new();
+        for stream_idx in 0..4usize {
+            let rt = rt.clone();
+            let env = env.clone();
+            let barrier = start_barrier.clone();
+            let mask = if stream_idx % 2 == 0 {
+                RKNPU_CORE0_MASK
+            } else {
+                RKNPU_CORE1_MASK
+            };
+            workers.push(thread::spawn(move || {
+                let mut waiter = env.waiter();
+                barrier.wait();
+                for _ in 0..6 {
+                    let (mut args, mut tasks) = single_core_submit(mask, 2000, 0);
+                    let mut metrics = Admission::default();
+                    let res = rt.submit_measured_with_waiter(
+                        &mut args,
+                        &mut tasks,
+                        false,
+                        test_clock_nanos,
+                        &mut waiter,
+                        &mut metrics,
+                    );
+                    assert_eq!(res, Ok(()));
+                    let int_status = tasks[0].int_status;
+                    assert_eq!(int_status, 0x3);
+                }
+            }));
+        }
+
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        isr_thread.join().unwrap();
+
+        let snap = rt.telemetry_snapshot();
+        assert_eq!(snap.submit_total, 24);
+        assert_eq!(snap.submit_ok, 24);
+        assert_eq!(snap.per_core_jobs, [12, 12, 0]);
+        assert_eq!(snap.per_core_completed, [12, 12, 0]);
+        assert_eq!(snap.busy_rejects, 0);
+        assert!(snap.max_concurrent_cores >= 2);
+        assert!(snap.wait_contentions > 0);
+        assert!(snap.wait_ns_total > 0);
+
+        // Verify zero polling fallbacks and strictly event-driven wake counts:
+        // 12 releases per core wake only that core's bucket (12 times each),
+        // never cross-waking the peer core.
+        assert_eq!(env.fallback_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(env.irq_events[0].load(Ordering::Relaxed), 12);
+        assert_eq!(env.irq_events[1].load(Ordering::Relaxed), 12);
+        // Each core had 12 releases (+1 initial install_waker broadcast).
+        assert_eq!(env.sched_wake_counts[0].load(Ordering::Relaxed), 13);
+        assert_eq!(env.sched_wake_counts[1].load(Ordering::Relaxed), 13);
+        assert_eq!(env.sched_wake_counts[2].load(Ordering::Relaxed), 1);
+        assert!(
+            env.sched_wait_calls.load(Ordering::Relaxed) <= 48,
+            "expected event-driven queue sleeps, got {} waits",
+            env.sched_wait_calls.load(Ordering::Relaxed)
+        );
+        assert!(
+            env.irq_wait_calls.load(Ordering::Relaxed) <= 48,
+            "expected event-driven IRQ sleeps, got {} waits",
+            env.irq_wait_calls.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn blocking_head_waiter_timeout_wakes_blocked_core1_waiter_immediately() {
+        let (rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let env = MockBlockingEnv::new([true, true, false]);
+        env.install_waker(&rt);
+
+        // Hold CORE0 while CORE1 stays free.
+        let _lease0 = rt
+            .acquire_cores(RKNPU_CORE0_MASK, true, 0, test_clock_nanos, &mut || {})
+            .unwrap();
+
+        // Head waiter wants CORE0|CORE1 with a short 25 ms timeout.
+        let rt_head = rt.clone();
+        let env_head = env.clone();
+        let head = thread::spawn(move || {
+            let mut waiter = env_head.waiter();
+            let mut metrics = Admission::default();
+            let res = rt_head.acquire_measured_with_waiter(
+                RKNPU_CORE0_MASK | RKNPU_CORE1_MASK,
+                false,
+                25,
+                test_clock_nanos,
+                &mut waiter,
+                &mut metrics,
+            );
+            assert!(matches!(res, Err(Error::TimedOut)));
+            assert!(metrics.queue_timeout);
+        });
+
+        let wait_limit = Instant::now() + Duration::from_secs(1);
+        while rt.scheduler.lock().waiters.len() != 1 {
+            assert!(Instant::now() < wait_limit);
+            thread::yield_now();
+        }
+
+        // Second waiter wants free CORE1 with a long 5000 ms timeout; it must
+        // sleep behind head and wake immediately when head times out and drops.
+        let rt_tail = rt.clone();
+        let env_tail = env.clone();
+        let tail_start = Instant::now();
+        let tail = thread::spawn(move || {
+            let mut waiter = env_tail.waiter();
+            let mut metrics = Admission::default();
+            let lease = rt_tail
+                .acquire_measured_with_waiter(
+                    RKNPU_CORE1_MASK,
+                    false,
+                    5000,
+                    test_clock_nanos,
+                    &mut waiter,
+                    &mut metrics,
+                )
+                .expect("CORE1 waiter must wake as soon as head waiter expires");
+            assert_eq!(lease.acquired_mask, RKNPU_CORE1_MASK);
+            assert!(metrics.queued);
+        });
+
+        head.join().unwrap();
+        tail.join().unwrap();
+        assert!(
+            tail_start.elapsed() < Duration::from_millis(500),
+            "CORE1 waiter was not woken promptly on head WaiterGuard drop ({:?})",
+            tail_start.elapsed()
+        );
+        assert_eq!(env.fallback_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn blocking_auto_waiter_claim_wakes_blocked_fixed_waiter_on_other_core() {
+        let (rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let env = MockBlockingEnv::new([true, true, false]);
+        env.install_waker(&rt);
+
+        // Hold both cores so AUTO and CORE1 waiters both enqueue in FIFO order.
+        let lease0 = rt
+            .acquire_cores(RKNPU_CORE0_MASK, true, 0, test_clock_nanos, &mut || {})
+            .unwrap();
+        let lease1 = rt
+            .acquire_cores(RKNPU_CORE1_MASK, true, 0, test_clock_nanos, &mut || {})
+            .unwrap();
+
+        // Gate W1 (AUTO) so W2 (CORE1) observes free CORE1 while W1 is still
+        // ahead, re-sleeps on bucket 1, and then W1 claims CORE0 (leaving CORE1
+        // free). Without W1's claim waking bucket 1, W2 would strand until timeout.
+        struct GatedWaiter {
+            inner: MockBlockingWaiter,
+            release_gate: StdArc<Barrier>,
+            gated: bool,
+        }
+        impl CoreCompletionWaiter for GatedWaiter {
+            fn wait_for_cores(
+                &mut self,
+                inflight_mask: u32,
+                deadline: SubmitDeadline,
+                now_ns: u64,
+                wait_iters: u64,
+            ) {
+                self.inner
+                    .wait_for_cores(inflight_mask, deadline, now_ns, wait_iters);
+            }
+        }
+        impl SubmitWaiter for GatedWaiter {
+            fn wait_scheduler(
+                &mut self,
+                bucket: usize,
+                deadline_ns: u64,
+                now_ns: u64,
+                ready: &dyn Fn() -> bool,
+            ) {
+                if !self.gated {
+                    self.gated = true;
+                    self.release_gate.wait();
+                }
+                self.inner
+                    .wait_scheduler(bucket, deadline_ns, now_ns, ready);
+            }
+        }
+
+        let w1_gate = StdArc::new(Barrier::new(2));
+        let w1_done = StdArc::new(Barrier::new(2));
+        let rt_auto = rt.clone();
+        let env_auto = env.clone();
+        let w1_gate_worker = w1_gate.clone();
+        let w1_done_worker = w1_done.clone();
+        let w_auto = thread::spawn(move || {
+            let mut waiter = GatedWaiter {
+                inner: env_auto.waiter(),
+                release_gate: w1_gate_worker,
+                gated: false,
+            };
+            let mut metrics = Admission::default();
+            let lease = rt_auto
+                .acquire_measured_with_waiter(
+                    RKNPU_CORE_AUTO_MASK,
+                    false,
+                    5000,
+                    test_clock_nanos,
+                    &mut waiter,
+                    &mut metrics,
+                )
+                .unwrap();
+            assert_eq!(lease.acquired_mask, RKNPU_CORE0_MASK);
+            // Keep CORE0 held until W2 proves it acquired CORE1 independently.
+            w1_done_worker.wait();
+        });
+
+        let wait_limit = Instant::now() + Duration::from_secs(1);
+        while rt.scheduler.lock().waiters.len() != 1 {
+            assert!(Instant::now() < wait_limit);
+            thread::yield_now();
+        }
+
+        let rt_c1 = rt.clone();
+        let env_c1 = env.clone();
+        let w2_done = w1_done.clone();
+        let w_c1 = thread::spawn(move || {
+            let mut waiter = env_c1.waiter();
+            let mut metrics = Admission::default();
+            let lease = rt_c1
+                .acquire_measured_with_waiter(
+                    RKNPU_CORE1_MASK,
+                    false,
+                    5000,
+                    test_clock_nanos,
+                    &mut waiter,
+                    &mut metrics,
+                )
+                .expect("CORE1 waiter must wake immediately after AUTO claims CORE0");
+            assert_eq!(lease.acquired_mask, RKNPU_CORE1_MASK);
+            w2_done.wait();
+        });
+
+        while rt.scheduler.lock().waiters.len() != 2 {
+            assert!(Instant::now() < wait_limit);
+            thread::yield_now();
+        }
+        // Wait until W2 has entered its first wait_scheduler call.
+        while env.sched_wait_calls.load(Ordering::Relaxed) < 1 {
+            assert!(Instant::now() < wait_limit);
+            thread::yield_now();
+        }
+
+        // Release CORE1 first while W1 is still paused before claiming: W2 wakes,
+        // sees W1(AUTO) ahead, and goes back to sleep on bucket 1 (2nd wait call).
+        drop(lease1);
+        while env.sched_wait_calls.load(Ordering::Relaxed) < 2 {
+            assert!(Instant::now() < wait_limit);
+            thread::yield_now();
+        }
+        // Give W2 a brief moment to settle in wait_timeout on bucket 1.
+        thread::sleep(Duration::from_millis(10));
+
+        // Now free CORE0 (resetting cursor to 0 so AUTO picks CORE0) and unblock W1.
+        rt.scheduler.lock().auto_core_cursor = 0;
+        let handoff_start = Instant::now();
+        drop(lease0);
+        w1_gate.wait();
+
+        w_c1.join().unwrap();
+        w_auto.join().unwrap();
+        assert!(
+            handoff_start.elapsed() < Duration::from_millis(500),
+            "CORE1 waiter stranded after AUTO claimed CORE0 ({:?})",
+            handoff_start.elapsed()
+        );
+        assert_eq!(env.fallback_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn blocking_quarantine_wakes_sleeping_queue_waiters_immediately() {
+        let (rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let env = MockBlockingEnv::new([true, true, false]);
+        env.install_waker(&rt);
+
+        let _lease0 = rt
+            .acquire_cores(RKNPU_CORE0_MASK, true, 0, test_clock_nanos, &mut || {})
+            .unwrap();
+
+        let mut waiters = Vec::new();
+        for mask in [RKNPU_CORE0_MASK, RKNPU_CORE0_MASK | RKNPU_CORE1_MASK] {
+            let rt = rt.clone();
+            let env = env.clone();
+            waiters.push(thread::spawn(move || {
+                let mut waiter = env.waiter();
+                let mut metrics = Admission::default();
+                let res = rt.acquire_measured_with_waiter(
+                    mask,
+                    false,
+                    5000,
+                    test_clock_nanos,
+                    &mut waiter,
+                    &mut metrics,
+                );
+                assert!(matches!(res, Err(Error::Quarantined)));
+                assert!(metrics.queued && !metrics.queue_timeout);
+            }));
+        }
+
+        let wait_limit = Instant::now() + Duration::from_secs(1);
+        while rt.scheduler.lock().waiters.len() != 2 {
+            assert!(Instant::now() < wait_limit);
+            thread::yield_now();
+        }
+
+        let start = Instant::now();
+        rt.quarantine();
+        for w in waiters {
+            w.join().unwrap();
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "quarantine failed to wake sleeping queue waiters promptly ({:?})",
+            start.elapsed()
+        );
+        assert_eq!(env.fallback_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn blocking_irq_submit_supports_multicore_staggered_irqs_and_timeout_quarantine() {
+        let (rt, pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let env = MockBlockingEnv::new([true, true, false]);
+        env.install_waker(&rt);
+
+        let page0_ptr = &*pages[0] as *const MockMmioPage as usize;
+        let page1_ptr = &*pages[1] as *const MockMmioPage as usize;
+
+        // 1. Staggered multi-core completion: CORE0 finishes at +5 ms, CORE1 at +15 ms.
+        let env_isr = env.clone();
+        let isr = thread::spawn(move || {
+            let p0 = unsafe { &*(page0_ptr as *const MockMmioPage) };
+            let p1 = unsafe { &*(page1_ptr as *const MockMmioPage) };
+            let limit = Instant::now() + Duration::from_secs(2);
+            while p0.interrupt_mask() == 0 || p1.interrupt_mask() == 0 {
+                assert!(Instant::now() < limit);
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(5));
+            env_isr.deliver_irq(0, 0x2);
+            thread::sleep(Duration::from_millis(10));
+            env_isr.deliver_irq(1, 0x1);
+        });
+
+        let (mut multi_args, mut multi_tasks) =
+            multi_core_submit(RKNPU_CORE0_MASK | RKNPU_CORE1_MASK, 2000, 0);
+        let mut waiter = env.waiter();
+        let mut metrics = Admission::default();
+        assert_eq!(
+            rt.submit_measured_with_waiter(
+                &mut multi_args,
+                &mut multi_tasks,
+                false,
+                test_clock_nanos,
+                &mut waiter,
+                &mut metrics,
+            ),
+            Ok(())
+        );
+        isr.join().unwrap();
+        let st0 = multi_tasks[0].int_status;
+        let st1 = multi_tasks[1].int_status;
+        assert_eq!((st0, st1), (0x3, 0x3));
+        assert_eq!(rt.telemetry_snapshot().per_core_completed, [1, 1, 0]);
+
+        // 2. Missing IRQ triggers deadline timeout and permanent quarantine.
+        let (mut to_args, mut to_tasks) = single_core_submit(RKNPU_CORE0_MASK, 25, 0);
+        let mut to_metrics = Admission::default();
+        let to_start = Instant::now();
+        assert_eq!(
+            rt.submit_measured_with_waiter(
+                &mut to_args,
+                &mut to_tasks,
+                false,
+                test_clock_nanos,
+                &mut waiter,
+                &mut to_metrics,
+            ),
+            Err(Error::Quarantined)
+        );
+        assert!(to_start.elapsed() >= Duration::from_millis(20));
+        assert!(to_start.elapsed() < Duration::from_millis(500));
+        assert!(to_metrics.fault && !to_metrics.queue_timeout);
+        assert_eq!(rt.telemetry_snapshot().timeout_recoveries, 1);
+        assert!(rt.telemetry_snapshot().quarantined);
+        assert_eq!(env.fallback_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn ack_irq_from_isr_returns_none_for_invalid_or_unmapped_core() {
+        assert_eq!(ack_irq_from_isr(RKNPU_MAX_CORES), None);
+        assert_eq!(ack_irq_from_isr(usize::MAX), None);
+    }
+
+    #[test]
+    fn scheduler_bucket_mapping_covers_fixed_auto_and_multicore_masks() {
+        assert_eq!(sched_bucket_for_mask(RKNPU_CORE0_MASK), 0);
+        assert_eq!(sched_bucket_for_mask(RKNPU_CORE1_MASK), 1);
+        assert_eq!(sched_bucket_for_mask(RKNPU_CORE2_MASK), 2);
+        assert_eq!(
+            sched_bucket_for_mask(RKNPU_CORE_AUTO_MASK),
+            SCHED_BUCKET_MULTI
+        );
+        assert_eq!(
+            sched_bucket_for_mask(RKNPU_CORE0_MASK | RKNPU_CORE1_MASK),
+            SCHED_BUCKET_MULTI
+        );
+        assert_eq!(
+            sched_wake_buckets_for_mask(RKNPU_CORE0_MASK),
+            (1 << 0) | (1 << SCHED_BUCKET_MULTI)
+        );
+        assert_eq!(
+            sched_wake_buckets_for_mask(RKNPU_CORE1_MASK),
+            (1 << 1) | (1 << SCHED_BUCKET_MULTI)
+        );
+        assert_eq!(
+            sched_wake_buckets_for_mask(RKNPU_CORE_AUTO_MASK),
+            SCHED_ALL_BUCKETS_MASK
+        );
     }
 }

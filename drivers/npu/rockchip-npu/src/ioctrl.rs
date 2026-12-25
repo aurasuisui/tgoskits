@@ -18,6 +18,8 @@ pub const RKNPU_JOB_NONBLOCK: u32 = 1 << 1;
 pub const RKNPU_MAX_CORES: usize = 3;
 const RKNPU_SYNC_POLL_LOG_INTERVAL: u64 = 1_000_000;
 const NANOS_PER_MILLISECOND: u64 = 1_000_000;
+/// `PC_INTERRUPT` DMA read/write error bits (bits 12..=13).
+const PC_INT_DMA_ERR_MASK: u32 = (1 << 12) | (1 << 13);
 static LOGGED_SUBMIT_CORE_LAYOUT: AtomicBool = AtomicBool::new(false);
 
 /// 子核心任务索引结构体
@@ -165,8 +167,76 @@ impl SubmitDeadline {
         }
     }
 
+    /// Returns the absolute monotonic expiration timestamp in nanoseconds.
+    pub const fn expires_at_ns(self) -> u64 {
+        self.expires_at_ns
+    }
+
     fn expired(self, now_ns: u64) -> bool {
         now_ns >= self.expires_at_ns
+    }
+}
+
+/// OS-supplied completion and blocking-wait hooks for [`submit_with_waiter`].
+///
+/// Implementations may either poll MMIO status registers (the default) or
+/// receive per-core completion status captured by hard-IRQ handlers while
+/// parking the submitting thread on a wait queue.
+pub trait CoreCompletionWaiter {
+    /// Returns whether completion interrupts on `core_idx` are acknowledged
+    /// exclusively by an ISR rather than direct task-context MMIO reads.
+    ///
+    /// When `true`, task context consumes completion status solely via
+    /// [`take_irq_status`](Self::take_irq_status) and never races with the ISR
+    /// on `PC_INTERRUPT_STATUS` / `PC_INTERRUPT_CLEAR` while a chunk is active.
+    fn core_irq_enabled(&self, _core_idx: usize) -> bool {
+        false
+    }
+
+    /// Invoked immediately before programming and starting a chunk on
+    /// `core_idx` (while the core is idle and exclusively leased).
+    ///
+    /// IRQ-backed implementations clear any stale latched status and drain any
+    /// stale pending wakeup for `core_idx` before hardware execution starts.
+    fn before_core_launch(&mut self, _core_idx: usize) {}
+
+    /// Atomically consumes and clears any latched raw `PC_INTERRUPT_STATUS`
+    /// bits captured by the ISR for `core_idx`.
+    fn take_irq_status(&mut self, _core_idx: usize) -> u32 {
+        0
+    }
+
+    /// Waits until any core in `inflight_mask` signals completion or `deadline`
+    /// expires (or spins/yields in polling fallback mode).
+    fn wait_for_cores(
+        &mut self,
+        inflight_mask: u32,
+        deadline: SubmitDeadline,
+        now_ns: u64,
+        wait_iters: u64,
+    );
+
+    /// Waits between iterations while clearing stuck pre-launch interrupts.
+    fn wait_clear(&mut self, _wait_iters: u64) {
+        spin_loop();
+    }
+}
+
+struct PollingCompletionWaiter<'a, F: FnMut(u64)>(&'a mut F);
+
+impl<F: FnMut(u64)> CoreCompletionWaiter for PollingCompletionWaiter<'_, F> {
+    fn wait_for_cores(
+        &mut self,
+        _inflight_mask: u32,
+        _deadline: SubmitDeadline,
+        _now_ns: u64,
+        wait_iters: u64,
+    ) {
+        (self.0)(wait_iters);
+    }
+
+    fn wait_clear(&mut self, wait_iters: u64) {
+        (self.0)(wait_iters);
     }
 }
 
@@ -404,7 +474,36 @@ pub fn submit_with_gate<G>(
     args: &mut RknpuSubmit,
     tasks: &mut [RknpuTask],
     clock: &mut impl FnMut() -> u64,
-    (on_wait, mut gate): (&mut impl FnMut(u64), impl FnMut() -> Result<G, RknpuError>),
+    (on_wait, gate): (&mut impl FnMut(u64), impl FnMut() -> Result<G, RknpuError>),
+) -> Result<(), RknpuError> {
+    let mut waiter = PollingCompletionWaiter(on_wait);
+    submit_with_waiter(
+        data,
+        core_mask,
+        cores,
+        args,
+        tasks,
+        clock,
+        &mut waiter,
+        gate,
+    )
+}
+
+/// Submits and waits for tasks on an explicit set of leased cores using
+/// [`CoreCompletionWaiter`] for per-core IRQ status handoff and blocking waits.
+///
+/// The admission guard returned by `gate` is held only across each individual
+/// MMIO launch (`submit_pc`), never while waiting, sleeping, or recovering.
+#[allow(clippy::too_many_arguments)]
+pub fn submit_with_waiter<G>(
+    data: &RknpuData,
+    core_mask: u32,
+    cores: &mut [(usize, &mut RknpuCore)],
+    args: &mut RknpuSubmit,
+    tasks: &mut [RknpuTask],
+    clock: &mut impl FnMut() -> u64,
+    waiter: &mut impl CoreCompletionWaiter,
+    mut gate: impl FnMut() -> Result<G, RknpuError>,
 ) -> Result<(), RknpuError> {
     if args.flags & RKNPU_JOB_NONBLOCK != 0 {
         debug!("Nonblock task");
@@ -515,23 +614,56 @@ pub fn submit_with_gate<G>(
             state.core_idx,
             deadline,
             clock,
-            on_wait,
+            &mut |iters| waiter.wait_clear(iters),
         )?;
-        submit_next_chunk_on_core(cores[state.slot_pos].1, data, state, args, tasks, &mut gate)?;
+        submit_next_chunk_on_core(
+            cores[state.slot_pos].1,
+            data,
+            state,
+            args,
+            tasks,
+            &mut gate,
+            waiter,
+        )?;
     }
 
     let mut wait_count: u64 = 0;
-    let result = poll_until_ready_with(deadline, clock, on_wait, || {
+    let mut wait_iters: u64 = 0;
+    let result = loop {
         let mut progressed = false;
+        let mut step_err = None;
         for state in states.iter_mut().filter(|state| state.inflight) {
-            progressed |= poll_core_completion_on_core(
+            match poll_core_completion_on_core(
                 cores[state.slot_pos].1,
                 data,
                 state,
                 args,
                 tasks,
                 &mut gate,
-            )?;
+                waiter,
+            ) {
+                Ok(done) => progressed |= done,
+                Err(err) => {
+                    step_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = step_err {
+            break Err(err);
+        }
+        let inflight_mask = states
+            .iter()
+            .filter(|state| state.inflight)
+            .fold(0u32, |mask, state| {
+                mask | core_mask_for_index(state.core_idx)
+            });
+        if inflight_mask == 0 {
+            break Ok(());
+        }
+        let now_ns = clock();
+        if deadline.expired(now_ns) {
+            break Err(RknpuError::Timeout);
         }
         if progressed {
             wait_count = 0;
@@ -544,8 +676,9 @@ pub fn submit_with_gate<G>(
                 );
             }
         }
-        Ok((!states.iter().any(|state| state.inflight)).then_some(()))
-    });
+        wait_iters = wait_iters.saturating_add(1);
+        waiter.wait_for_cores(inflight_mask, deadline, now_ns, wait_iters);
+    };
     if let Err(RknpuError::Timeout) = result {
         for state in states.iter().filter(|state| state.inflight) {
             let core = &cores[state.slot_pos].1;
@@ -597,6 +730,7 @@ fn submit_next_chunk_on_core<G>(
     args: &mut RknpuSubmit,
     tasks: &mut [RknpuTask],
     gate: &mut impl FnMut() -> Result<G, RknpuError>,
+    waiter: &mut impl CoreCompletionWaiter,
 ) -> Result<(), RknpuError> {
     let max_submit_number = data.max_submit_number as usize;
 
@@ -630,6 +764,9 @@ fn submit_next_chunk_on_core<G>(
         "Submit {task_number} jobs on core {}: {job:#x?}",
         state.core_idx
     );
+    // Clear any stale latched IRQ state before hardware execution starts on
+    // this exclusively leased, idle core.
+    waiter.before_core_launch(state.core_idx);
     {
         let _permit = gate()?;
         core.submit_pc(data, &job)
@@ -652,23 +789,34 @@ fn poll_core_completion_on_core<G>(
     args: &mut RknpuSubmit,
     tasks: &mut [RknpuTask],
     gate: &mut impl FnMut() -> Result<G, RknpuError>,
+    waiter: &mut impl CoreCompletionWaiter,
 ) -> Result<bool, RknpuError> {
-    let status = core.pc().interrupt_status.get();
-    let status = rknpu_fuzz_status(status);
-
-    if status != state.current_int_mask {
-        if status != 0 {
-            warn!(
-                "rknpu submit: core {} unexpected interrupt status={:#x}, int_mask={:#x}",
-                state.core_idx, status, state.current_int_mask
-            );
-            return Err(RknpuError::TaskError);
-        }
+    let irq_driven = waiter.core_irq_enabled(state.core_idx);
+    let raw_status = if irq_driven {
+        waiter.take_irq_status(state.core_idx)
+    } else {
+        core.pc().interrupt_status.get()
+    };
+    if raw_status == 0 {
         return Ok(false);
     }
 
+    let status = rknpu_fuzz_status(raw_status);
+    if status != state.current_int_mask || (raw_status & PC_INT_DMA_ERR_MASK) != 0 {
+        warn!(
+            "rknpu submit: core {} unexpected interrupt raw={:#x}, fuzz={:#x}, int_mask={:#x}",
+            state.core_idx, raw_status, status, state.current_int_mask
+        );
+        return Err(RknpuError::TaskError);
+    }
+
     let int_status = status;
-    core.pc().clean_interrupts();
+    // When IRQ-driven, the ISR already cleared the hardware interrupt before
+    // publishing `raw_status`; never touch `PC_INTERRUPT_CLEAR` from task
+    // context here.
+    if !irq_driven {
+        core.pc().clean_interrupts();
+    }
 
     if state.current_number == 0 {
         return Err(RknpuError::TaskError);
@@ -680,7 +828,7 @@ fn poll_core_completion_on_core<G>(
         .int_status = int_status;
 
     if state.task_iter < state.task_end {
-        submit_next_chunk_on_core(core, data, state, args, tasks, gate)?;
+        submit_next_chunk_on_core(core, data, state, args, tasks, gate, waiter)?;
     } else {
         state.inflight = false;
     }
@@ -968,5 +1116,325 @@ mod tests {
         assert_eq!(int_status_0, 0x3);
         assert_eq!(int_status_1, 0x3);
         assert_eq!(args.task_counter, 2);
+    }
+
+    #[repr(align(4096))]
+    struct MockMmioPage([u32; 0x10000 / 4]);
+
+    impl MockMmioPage {
+        fn new() -> alloc::boxed::Box<Self> {
+            alloc::boxed::Box::new(Self([0; 0x10000 / 4]))
+        }
+
+        fn core(&mut self) -> RknpuCore {
+            let ptr = NonNull::new(self.0.as_mut_ptr().cast::<u8>()).unwrap();
+            unsafe { RknpuCore::new(ptr) }
+        }
+
+        fn set_interrupt_status(&mut self, val: u32) {
+            unsafe {
+                core::ptr::write_volatile(self.0.as_mut_ptr().add(0x28 / 4), val);
+            }
+        }
+
+        fn interrupt_clear(&self) -> u32 {
+            unsafe { core::ptr::read_volatile(self.0.as_ptr().add(0x24 / 4)) }
+        }
+    }
+
+    struct MockIrqWaiter<F: FnMut(u32, SubmitDeadline, u64, u64, &mut [u32; RKNPU_MAX_CORES])> {
+        enabled: [bool; RKNPU_MAX_CORES],
+        latched: [u32; RKNPU_MAX_CORES],
+        before_launch_calls: [usize; RKNPU_MAX_CORES],
+        observed_masks: Vec<u32>,
+        on_wait: F,
+    }
+
+    impl<F: FnMut(u32, SubmitDeadline, u64, u64, &mut [u32; RKNPU_MAX_CORES])> CoreCompletionWaiter
+        for MockIrqWaiter<F>
+    {
+        fn core_irq_enabled(&self, core_idx: usize) -> bool {
+            self.enabled.get(core_idx).copied().unwrap_or(false)
+        }
+
+        fn before_core_launch(&mut self, core_idx: usize) {
+            self.before_launch_calls[core_idx] += 1;
+            self.latched[core_idx] = 0;
+        }
+
+        fn take_irq_status(&mut self, core_idx: usize) -> u32 {
+            core::mem::replace(&mut self.latched[core_idx], 0)
+        }
+
+        fn wait_for_cores(
+            &mut self,
+            inflight_mask: u32,
+            deadline: SubmitDeadline,
+            now_ns: u64,
+            wait_iters: u64,
+        ) {
+            self.observed_masks.push(inflight_mask);
+            (self.on_wait)(
+                inflight_mask,
+                deadline,
+                now_ns,
+                wait_iters,
+                &mut self.latched,
+            );
+        }
+    }
+
+    #[test]
+    fn ack_interrupt_returns_none_when_idle_and_clears_when_pending() {
+        let mut page = MockMmioPage::new();
+        let core = page.core();
+        assert_eq!(core.ack_interrupt(), None);
+        assert_eq!(page.interrupt_clear(), 0);
+
+        page.set_interrupt_status(0x1000);
+        assert_eq!(core.ack_interrupt(), Some(0x1000));
+        assert_eq!(
+            page.interrupt_clear(),
+            crate::registers::consts::INT_CLEAR_ALL
+        );
+    }
+
+    #[test]
+    fn irq_waiter_clears_stale_status_handles_multichunk_and_avoids_mmio_clear_race() {
+        let mut page0 = MockMmioPage::new();
+        let mut core0 = page0.core();
+        let mut data = RknpuData::new(crate::RknpuType::Rk3576);
+        data.max_submit_number = 1; // Force two sequential chunks on core 0.
+
+        let mut args = RknpuSubmit {
+            timeout: 100,
+            task_number: 2,
+            core_mask: RKNPU_CORE0_MASK,
+            ..RknpuSubmit::default()
+        };
+        let mut tasks = [
+            RknpuTask {
+                regcfg_amount: 4,
+                regcmd_addr: 0x1000_0000,
+                int_mask: 0x3,
+                ..Default::default()
+            },
+            RknpuTask {
+                regcfg_amount: 4,
+                regcmd_addr: 0x2000_0000,
+                int_mask: 0x300,
+                ..Default::default()
+            },
+        ];
+
+        let mut now_ns = 0u64;
+        let mut waiter = MockIrqWaiter {
+            enabled: [true, false, false],
+            // Stale unexpected status present before launch must be cleared by before_core_launch.
+            latched: [0xc, 0, 0],
+            before_launch_calls: [0; RKNPU_MAX_CORES],
+            observed_masks: Vec::new(),
+            on_wait: |mask, _deadline, _now, iters, latched| {
+                assert_eq!(mask, RKNPU_CORE0_MASK);
+                // First wait completes chunk 1 with raw bit 0x1 (fuzzed to 0x3);
+                // second wait completes chunk 2 with raw bit 0x100 (fuzzed to 0x300).
+                latched[0] = if iters == 1 { 0x1 } else { 0x100 };
+            },
+        };
+        let mut core_refs = [(0usize, &mut core0)];
+        let result = submit_with_waiter(
+            &data,
+            RKNPU_CORE0_MASK,
+            &mut core_refs,
+            &mut args,
+            &mut tasks,
+            &mut || {
+                now_ns += 1_000;
+                now_ns
+            },
+            &mut waiter,
+            || Ok(()),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(waiter.before_launch_calls[0], 2);
+        assert_eq!(
+            waiter.observed_masks,
+            alloc::vec![RKNPU_CORE0_MASK, RKNPU_CORE0_MASK]
+        );
+        let int_status_0 = tasks[0].int_status;
+        let int_status_1 = tasks[1].int_status;
+        assert_eq!(int_status_0, 0x3);
+        assert_eq!(int_status_1, 0x300);
+        // Task-context completion did not overwrite PC_INTERRUPT_CLEAR with INT_CLEAR_ALL
+        // after submit_pc wrote task.int_mask (0x300) into interrupt_clear.
+        assert_eq!(page0.interrupt_clear(), 0x300);
+    }
+
+    #[test]
+    fn irq_waiter_narrows_multicore_inflight_mask_as_cores_finish() {
+        let mut page0 = MockMmioPage::new();
+        let mut page1 = MockMmioPage::new();
+        let mut core0 = page0.core();
+        let mut core1 = page1.core();
+        let data = RknpuData::new(crate::RknpuType::Rk3576);
+
+        let mut args = RknpuSubmit {
+            timeout: 100,
+            task_number: 2,
+            core_mask: RKNPU_CORE0_MASK | RKNPU_CORE1_MASK,
+            ..RknpuSubmit::default()
+        };
+        args.subcore_task[0] = RknpuSubcoreTask {
+            task_start: 0,
+            task_number: 1,
+        };
+        args.subcore_task[1] = RknpuSubcoreTask {
+            task_start: 1,
+            task_number: 1,
+        };
+        let mut tasks = [
+            RknpuTask {
+                regcfg_amount: 4,
+                regcmd_addr: 0x1000_0000,
+                int_mask: 0x3,
+                ..Default::default()
+            },
+            RknpuTask {
+                regcfg_amount: 4,
+                regcmd_addr: 0x2000_0000,
+                int_mask: 0x3,
+                ..Default::default()
+            },
+        ];
+
+        let mut now_ns = 0u64;
+        let mut waiter = MockIrqWaiter {
+            enabled: [true, true, false],
+            latched: [0; RKNPU_MAX_CORES],
+            before_launch_calls: [0; RKNPU_MAX_CORES],
+            observed_masks: Vec::new(),
+            on_wait: |mask, _deadline, _now, iters, latched| {
+                if iters == 1 {
+                    assert_eq!(mask, RKNPU_CORE0_MASK | RKNPU_CORE1_MASK);
+                    latched[0] = 0x2;
+                } else {
+                    assert_eq!(mask, RKNPU_CORE1_MASK);
+                    latched[1] = 0x1;
+                }
+            },
+        };
+        let mut core_refs = [(0usize, &mut core0), (1usize, &mut core1)];
+        let result = submit_with_waiter(
+            &data,
+            RKNPU_CORE0_MASK | RKNPU_CORE1_MASK,
+            &mut core_refs,
+            &mut args,
+            &mut tasks,
+            &mut || {
+                now_ns += 1_000;
+                now_ns
+            },
+            &mut waiter,
+            || Ok(()),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            waiter.observed_masks,
+            alloc::vec![RKNPU_CORE0_MASK | RKNPU_CORE1_MASK, RKNPU_CORE1_MASK]
+        );
+        let int_status_0 = tasks[0].int_status;
+        let int_status_1 = tasks[1].int_status;
+        assert_eq!((int_status_0, int_status_1), (0x3, 0x3));
+    }
+
+    #[test]
+    fn irq_waiter_rejects_dma_error_bits_and_respects_deadline_timeout() {
+        let data = RknpuData::new(crate::RknpuType::Rk3576);
+        for bad_raw in [0xc_u32, 1 << 12, (1 << 13) | 0x3] {
+            let mut page0 = MockMmioPage::new();
+            let mut core0 = page0.core();
+            let mut args = RknpuSubmit {
+                timeout: 100,
+                task_number: 1,
+                core_mask: RKNPU_CORE0_MASK,
+                ..RknpuSubmit::default()
+            };
+            let mut tasks = [RknpuTask {
+                regcfg_amount: 4,
+                regcmd_addr: 0x1000_0000,
+                int_mask: 0x3,
+                ..Default::default()
+            }];
+            let mut now_ns = 0u64;
+            let mut waiter = MockIrqWaiter {
+                enabled: [true, false, false],
+                latched: [0; RKNPU_MAX_CORES],
+                before_launch_calls: [0; RKNPU_MAX_CORES],
+                observed_masks: Vec::new(),
+                on_wait: |_mask, _deadline, _now, _iters, latched| {
+                    latched[0] = bad_raw;
+                },
+            };
+            let mut core_refs = [(0usize, &mut core0)];
+            assert_eq!(
+                submit_with_waiter(
+                    &data,
+                    RKNPU_CORE0_MASK,
+                    &mut core_refs,
+                    &mut args,
+                    &mut tasks,
+                    &mut || {
+                        now_ns += 1_000;
+                        now_ns
+                    },
+                    &mut waiter,
+                    || Ok(()),
+                ),
+                Err(RknpuError::TaskError),
+                "raw={bad_raw:#x}"
+            );
+        }
+
+        // Timeout when no IRQ arrives before deadline.
+        let mut page0 = MockMmioPage::new();
+        let mut core0 = page0.core();
+        let mut args = RknpuSubmit {
+            timeout: 1,
+            task_number: 1,
+            core_mask: RKNPU_CORE0_MASK,
+            ..RknpuSubmit::default()
+        };
+        let mut tasks = [RknpuTask {
+            regcfg_amount: 4,
+            regcmd_addr: 0x1000_0000,
+            int_mask: 0x3,
+            ..Default::default()
+        }];
+        let mut now_ns = 0u64;
+        let mut waiter = MockIrqWaiter {
+            enabled: [true, false, false],
+            latched: [0; RKNPU_MAX_CORES],
+            before_launch_calls: [0; RKNPU_MAX_CORES],
+            observed_masks: Vec::new(),
+            on_wait: |_mask, deadline, _now, _iters, _latched| {
+                assert_eq!(deadline.expires_at_ns(), NANOS_PER_MILLISECOND);
+            },
+        };
+        let mut core_refs = [(0usize, &mut core0)];
+        let result = submit_with_waiter(
+            &data,
+            RKNPU_CORE0_MASK,
+            &mut core_refs,
+            &mut args,
+            &mut tasks,
+            &mut || {
+                let current = now_ns;
+                now_ns = now_ns.saturating_add(NANOS_PER_MILLISECOND);
+                current
+            },
+            &mut waiter,
+            || Ok(()),
+        );
+        assert_eq!(result, Err(RknpuError::Timeout));
     }
 }
