@@ -9,9 +9,10 @@ use core::{
 };
 
 use ax_driver::rknpu::{
-    self, CoreCompletionWaiter, GemCachePolicy, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK,
-    RKNPU_CORE2_MASK, RKNPU_MAX_CORES, RknpuAction, RknpuMemCreate, RknpuMemDestroy, RknpuMemMap,
-    RknpuMemSync, RknpuSubmit, RknpuTask, SubmitDeadline, SubmitWaiter,
+    self, CoreCompletionWaiter, GemBufferInfo, GemCachePolicy, GemOwner, ImportedSyncOps,
+    RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RKNPU_MAX_CORES, RKNPU_MEM_CACHEABLE,
+    RknpuAction, RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit,
+    RknpuTask, SubmitDeadline, SubmitWaiter,
 };
 use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use ax_std::os::arceos::task::{
@@ -25,7 +26,7 @@ use ax_std::os::arceos::task::{
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use bytemuck::{AnyBitPattern, NoUninit};
-use linux_raw_sys::general::O_CLOEXEC;
+use linux_raw_sys::general::{O_CLOEXEC, O_RDWR};
 
 use super::drm::{DrmUnique, DrmVersion};
 use crate::{
@@ -33,10 +34,14 @@ use crate::{
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat, add_file_like, current_fd_table,
         dma_buf_seek,
-        dmabuf::{ContiguousDmaBuf, resolve_contiguous_dmabuf},
+        dmabuf::{
+            ContiguousDmaBuf, DMA_BUF_IOCTL_SYNC, DMA_BUF_SET_NAME_A, DMA_BUF_SET_NAME_B,
+            DmaCacheSync, DmaCoherencyKind, resolve_any_contiguous_dmabuf,
+            validate_and_sync_dmabuf,
+        },
         release_locks_on_close,
     },
-    mm::{vm_load, vm_write_slice},
+    mm::{UserConstPtr, vm_load, vm_write_slice},
     pseudofs::{
         DeviceOps,
         dev::{
@@ -75,6 +80,8 @@ struct AlignedIoctlData([u8; STACK_DATA_SIZE]);
 const DRM_IOCTL_VERSION_NR: u32 = 0;
 /// DRM ioctl get unique command number
 const DRM_IOCTL_GET_UNIQUE_NR: u32 = 1;
+/// DRM ioctl gem close command number
+const DRM_IOCTL_GEM_CLOSE_NR: u32 = 0x09;
 /// DRM ioctl gem flink command number
 const DRM_IOCTL_GEM_FLINK_NR: u32 = 10;
 /// DRM ioctl prime handle to fd command number
@@ -1310,6 +1317,15 @@ impl Card1File {
         match nr {
             DRM_IOCTL_VERSION_NR => drm_version(current, &mut stack_data.0)?,
             DRM_IOCTL_GET_UNIQUE_NR => drm_get_unique(&mut stack_data.0)?,
+            DRM_IOCTL_GEM_CLOSE_NR => {
+                if in_size < mem::size_of::<DrmGemClose>() {
+                    return Err(VfsError::InvalidInput.into());
+                }
+                self.drm_gem_close_ioctl(&stack_data.0)?;
+                // `DRM_IOCTL_GEM_CLOSE` is `_IOW` (write-only input); never
+                // write back to userspace after destroying the handle.
+                return Ok(0);
+            }
             DRM_IOCTL_GEM_FLINK_NR => {
                 drm_gem_flink_ioctl(&mut stack_data.0)?;
             }
@@ -1325,12 +1341,20 @@ impl Card1File {
         // copy-back. The guard remains armed until the user-visible result has
         // been copied successfully, so a bad output pointer cannot commit a
         // resource that userspace never received.
-        copy_to_user(current, arg, &stack_data.0[..in_size])?;
+        if drm_ioctl_reads_back(cmd) {
+            copy_to_user(current, arg, &stack_data.0[..in_size])?;
+        }
         if let Some(rollback) = prime_rollback {
             rollback.commit();
         }
         Ok(0)
     }
+}
+
+/// Return whether a DRM ioctl command carries `_IOC_READ` (bit 31) and therefore
+/// expects kernel-to-user copy-back of its argument struct.
+const fn drm_ioctl_reads_back(cmd: u32) -> bool {
+    ((cmd >> 30) & 2) != 0
 }
 
 /// Return whether `[address, address + length)` is fully contained in a GEM
@@ -1446,6 +1470,21 @@ impl Card1File {
             RknpuCmd::MemCreate => {
                 let mut mem_create_args = RknpuMemCreate::default();
                 copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_create_args), arg)?;
+                if mem_create_args.handle != 0 {
+                    // `librknnrt.so` (`rknn_create_mem_from_fd` -> `rknn_set_io_mem`)
+                    // follows `DRM_IOCTL_PRIME_FD_TO_HANDLE` with `RKNPU_MEM_CREATE`
+                    // passing the imported handle (often with `size == 0`) to query
+                    // `(size, obj_addr, dma_addr)` without allocating a new GEM.
+                    resolve_existing_mem_create(
+                        &self.handles.lock(),
+                        &mut mem_create_args,
+                        |global_handle| {
+                            observed(Call::Lookup, rknpu::buffer_info(global_handle), 0, None)
+                        },
+                    )?;
+                    copy_to_user(current, arg, bytemuck::bytes_of(&mem_create_args))?;
+                    return Ok(0);
+                }
                 observed(
                     Call::Gem,
                     rknpu::mem_create(&self.owner, &mut mem_create_args),
@@ -1484,10 +1523,7 @@ impl Card1File {
             RknpuCmd::MemDestroy => {
                 let mut mem_destroy = RknpuMemDestroy::default();
                 copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_destroy), arg)?;
-                let global_handle = self.global_handle(mem_destroy.handle)?;
-                observed(Call::Gem, rknpu::mem_destroy(global_handle), 0, None)
-                    .map_err(map_rknpu_err)?;
-                self.remove_handle(mem_destroy.handle)?;
+                self.destroy_local_handle(mem_destroy.handle)?;
             }
             RknpuCmd::MemSync => {
                 let mut mem_sync = RknpuMemSync::default();
@@ -1528,6 +1564,17 @@ impl Card1File {
         Ok(0)
     }
 
+    fn destroy_local_handle(&self, local_handle: u32) -> VfsResult<()> {
+        destroy_local_handle_in(&mut self.handles.lock(), local_handle, |global_handle| {
+            observed(Call::Gem, rknpu::mem_destroy(global_handle), 0, None)
+        })
+    }
+
+    fn drm_gem_close_ioctl(&self, data: &[u8]) -> VfsResult<()> {
+        let req = unsafe { *(data.as_ptr() as *const DrmGemClose) };
+        self.destroy_local_handle(req.handle)
+    }
+
     fn drm_prime_handle_to_fd_ioctl(&self, data: &mut [u8]) -> VfsResult<PrimeRollback<'_>> {
         let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
         let exported: Arc<dyn FileLike> = Arc::new(
@@ -1541,17 +1588,25 @@ impl Card1File {
 
     fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<PrimeRollback<'_>> {
         let req = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
-        let buf = resolve_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
+        let buf = resolve_any_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
         let cpu_base = buf.dma_cpu_base().ok_or(VfsError::InvalidInput)?;
         let size = buf.dma_size();
+        let import_flags = match buf.dma_coherency() {
+            DmaCoherencyKind::Cached => RKNPU_MEM_CACHEABLE,
+            DmaCoherencyKind::Coherent => 0,
+        };
+        let sync_ops = buf
+            .dma_sync_ops()
+            .map(|ops| Arc::new(DmaBufSyncAdapter(ops)) as Arc<dyn ImportedSyncOps>);
         let global_handle = observed(
             Call::Gem,
-            rknpu::mem_import(
+            rknpu::mem_import_with_sync(
                 buf.dma_phys_base() as u64,
                 cpu_base,
                 size,
-                0,
+                import_flags,
                 buf.dma_retainer(),
+                sync_ops,
             ),
             0,
             None,
@@ -1565,6 +1620,58 @@ impl Card1File {
             }
         };
         Ok(PrimeRollback::new_import(self, req.handle, global_handle))
+    }
+}
+
+fn resolve_existing_mem_create(
+    handles: &HandleTable,
+    args: &mut RknpuMemCreate,
+    lookup: impl FnOnce(u32) -> Result<GemBufferInfo, rknpu::Error>,
+) -> VfsResult<()> {
+    let global_handle = handles.global_handle(args.handle)?;
+    let info = lookup(global_handle).map_err(map_rknpu_err)?;
+    if args.size > info.size as u64 {
+        return Err(VfsError::InvalidInput);
+    }
+    args.size = info.size as u64;
+    args.obj_addr = info.obj_addr as u64;
+    args.dma_addr = info.dma_addr;
+    args.sram_size = 0;
+    Ok(())
+}
+
+fn destroy_local_handle_in(
+    handles: &mut HandleTable,
+    local_handle: u32,
+    destroy: impl FnOnce(u32) -> Result<(), rknpu::Error>,
+) -> VfsResult<()> {
+    let global_handle = handles.global_handle(local_handle)?;
+    destroy(global_handle).map_err(map_rknpu_err)?;
+    handles.remove(local_handle)?;
+    Ok(())
+}
+
+struct DmaBufSyncAdapter(Arc<dyn DmaCacheSync>);
+
+impl ImportedSyncOps for DmaBufSyncAdapter {
+    fn prepare_for_device(&self, offset: usize, len: usize) {
+        self.0.sync_for_device(offset, len);
+    }
+
+    fn complete_for_cpu(&self, offset: usize, len: usize) {
+        self.0.sync_for_cpu(offset, len);
+    }
+}
+
+struct GemSyncAdapter(Arc<dyn ImportedSyncOps>);
+
+impl DmaCacheSync for GemSyncAdapter {
+    fn sync_for_device(&self, offset: usize, len: usize) {
+        self.0.prepare_for_device(offset, len);
+    }
+
+    fn sync_for_cpu(&self, offset: usize, len: usize) {
+        self.0.complete_for_cpu(offset, len);
     }
 }
 
@@ -1720,9 +1827,11 @@ fn retry_deferred_gem_destroys() {
     destroy_batch(pending, destroy_observed, defer_gem_destroy);
 }
 
-struct ExportedGemBuffer {
+pub(crate) struct ExportedGemBuffer {
     range: PhysAddrRange,
+    cpu_base: usize,
     cache_policy: GemCachePolicy,
+    sync_ops: Option<Arc<dyn ImportedSyncOps>>,
     /// Keeps the backing GEM allocation alive for as long as a mapping derived
     /// from this buffer exists, so a `MemDestroy` (or a closed source dma-buf fd)
     /// cannot free pages that are still mapped (use-after-free guard).
@@ -1730,29 +1839,51 @@ struct ExportedGemBuffer {
 }
 
 impl ExportedGemBuffer {
+    #[cfg(all(test, not(axtest)))]
     fn new(
         range: PhysAddrRange,
         cache_policy: GemCachePolicy,
         retainer: Arc<dyn Any + Send + Sync>,
     ) -> Self {
+        Self::with_sync(range, range.start.as_usize(), cache_policy, None, retainer)
+    }
+
+    fn with_sync(
+        range: PhysAddrRange,
+        cpu_base: usize,
+        cache_policy: GemCachePolicy,
+        sync_ops: Option<Arc<dyn ImportedSyncOps>>,
+        retainer: Arc<dyn Any + Send + Sync>,
+    ) -> Self {
         Self {
             range,
+            cpu_base,
             cache_policy,
+            sync_ops,
             retainer,
         }
     }
 
+    pub(crate) fn sync(&self, flags: u64) -> StarryResult<()> {
+        let adapter = self.sync_ops.as_ref().map(|ops| GemSyncAdapter(ops.clone()));
+        let sync_ref: Option<&dyn DmaCacheSync> = adapter.as_ref().map(|a| a as &dyn DmaCacheSync);
+        validate_and_sync_dmabuf(flags, self.range.size(), sync_ref)
+    }
+
     fn device_mmap_kind(&self) -> DeviceMmap {
         // Anchor the mapping to the backing allocation so it cannot be freed while
-        // still mapped.
+        // still mapped. Select `PhysicalCached` whenever the backing memory is
+        // cacheable (`sync_ops.is_some()`, which covers all `OwnedGem`s backed by
+        // cached `ContiguousArray` RAM — even with `NonCacheable`/`WriteCombine`
+        // flags — as well as re-exported cached DMA-BUFs) to prevent ARM64
+        // mismatched Normal-WB vs Uncached PTE aliases on the same physical pages.
+        // Only truly DMA-coherent / uncached backings (`sync_ops.is_none()`, e.g.
+        // a re-exported `DmaBufFile`) use `DeviceMmap::Physical`.
         let anchor = Some(self.retainer.clone());
-        match self.cache_policy {
-            GemCachePolicy::Cacheable => DeviceMmap::PhysicalCached(self.range, anchor),
-            // Starry does not expose a write-combine PTE mode yet; keep it
-            // non-cacheable instead of accidentally upgrading it to cached.
-            GemCachePolicy::NonCacheable | GemCachePolicy::WriteCombine => {
-                DeviceMmap::Physical(self.range, anchor)
-            }
+        if self.sync_ops.is_some() || matches!(self.cache_policy, GemCachePolicy::Cacheable) {
+            DeviceMmap::PhysicalCached(self.range, anchor)
+        } else {
+            DeviceMmap::Physical(self.range, anchor)
         }
     }
 
@@ -1772,6 +1903,38 @@ impl ExportedGemBuffer {
     }
 }
 
+impl ContiguousDmaBuf for ExportedGemBuffer {
+    fn dma_phys_base(&self) -> usize {
+        self.range.start.as_usize()
+    }
+
+    fn dma_size(&self) -> usize {
+        self.range.size()
+    }
+
+    fn dma_cpu_base(&self) -> Option<usize> {
+        Some(self.cpu_base)
+    }
+
+    fn dma_coherency(&self) -> DmaCoherencyKind {
+        if self.sync_ops.is_some() {
+            DmaCoherencyKind::Cached
+        } else {
+            DmaCoherencyKind::Coherent
+        }
+    }
+
+    fn dma_sync_ops(&self) -> Option<Arc<dyn DmaCacheSync>> {
+        self.sync_ops
+            .as_ref()
+            .map(|ops| Arc::new(GemSyncAdapter(ops.clone())) as Arc<dyn DmaCacheSync>)
+    }
+
+    fn dma_retainer(&self) -> Arc<dyn Any + Send + Sync> {
+        self.retainer.clone()
+    }
+}
+
 impl FileLike for ExportedGemBuffer {
     fn seek(&self, pos: ax_io::SeekFrom) -> StarryResult<u64> {
         dma_buf_seek(self.range.size() as u64, pos)
@@ -1781,12 +1944,35 @@ impl FileLike for ExportedGemBuffer {
         Err(StarryError::InvalidInput)
     }
 
+    fn stat(&self) -> StarryResult<Kstat> {
+        Ok(Kstat {
+            size: self.range.size() as u64,
+            ..Default::default()
+        })
+    }
+
     fn path(&self) -> Cow<'_, str> {
         "anon_inode:[rknpu-gem]".into()
     }
 
+    fn open_flags(&self) -> u32 {
+        O_RDWR
+    }
+
     fn device_mmap(&self, _offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
         Ok(self.device_mmap_kind())
+    }
+
+    fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
+        match cmd {
+            DMA_BUF_IOCTL_SYNC => {
+                let flags = UserConstPtr::<u64>::from(arg).read(current)?;
+                self.sync(flags)?;
+                Ok(0)
+            }
+            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => Ok(0),
+            _ => Err(StarryError::NotATty),
+        }
     }
 }
 
@@ -1829,10 +2015,15 @@ fn exported_gem_buffer(handle: u32) -> StarryResult<ExportedGemBuffer> {
     let retainer = observed(Call::Lookup, rknpu::buffer_retainer(handle), 0, None)
         .map_err(map_rknpu_err)
         .map_err(StarryError::from)?;
+    let sync_ops = observed(Call::Lookup, rknpu::buffer_sync_ops(handle), 0, None)
+        .map_err(map_rknpu_err)
+        .map_err(StarryError::from)?;
     let paddr = PhysAddr::from(info.dma_addr as usize);
-    Ok(ExportedGemBuffer::new(
+    Ok(ExportedGemBuffer::with_sync(
         PhysAddrRange::from_start_size(paddr, info.size),
+        info.obj_addr,
         info.cache_policy,
+        sync_ops,
         retainer,
     ))
 }
@@ -1867,6 +2058,16 @@ fn copy_to_user(current: &UserTaskRef, dst: usize, src: &[u8]) -> Result<(), Vfs
         warn!("[rknpu]: copy_to_user failed: {err:?}");
         VfsError::BadAddress
     })
+}
+
+/// DRM_IOCTL_GEM_CLOSE ioctl argument type
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, AnyBitPattern, NoUninit)]
+struct DrmGemClose {
+    /// GEM handle to close
+    handle: u32,
+    /// Padding
+    pad: u32,
 }
 
 /// DRM_IOCTL_GEM_FLINK ioctl argument type
@@ -2785,5 +2986,207 @@ mod tests {
         assert_eq!(NPU_IRQ_STATUS[core_idx].load(Ordering::Acquire), 0);
 
         NPU_IRQ_ENABLED[core_idx].store(prev, Ordering::Release);
+    }
+
+    #[test]
+    fn mem_create_with_nonzero_handle_resolves_imported_gem_without_reallocation() {
+        let mut table = HandleTable::new();
+        let local = table.insert(77, 0xffff_1000_0000, 0x8000).unwrap();
+        let info = GemBufferInfo {
+            obj_addr: 0xffff_1000_0000,
+            dma_addr: 0x4000_0000,
+            size: 0x8000,
+            flags: RKNPU_MEM_CACHEABLE,
+            cache_policy: GemCachePolicy::Cacheable,
+        };
+
+        // `librknnrt.so` passes `handle = prime.handle` and `size = 0`.
+        let mut args = RknpuMemCreate {
+            handle: local,
+            size: 0,
+            ..Default::default()
+        };
+        resolve_existing_mem_create(&table, &mut args, |global| {
+            assert_eq!(global, 77);
+            Ok(info)
+        })
+        .unwrap();
+        assert_eq!(args.handle, local);
+        assert_eq!(args.size, 0x8000);
+        assert_eq!(args.obj_addr, 0xffff_1000_0000);
+        assert_eq!(args.dma_addr, 0x4000_0000);
+        assert_eq!(args.sram_size, 0);
+
+        // Requesting a sub-size <= backing size also succeeds and reports full backing size.
+        let mut sub_args = RknpuMemCreate {
+            handle: local,
+            size: 0x4000,
+            ..Default::default()
+        };
+        resolve_existing_mem_create(&table, &mut sub_args, |_| Ok(info)).unwrap();
+        assert_eq!(sub_args.size, 0x8000);
+
+        // Oversized request is rejected with InvalidInput.
+        let mut oversized = RknpuMemCreate {
+            handle: local,
+            size: 0x8001,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_existing_mem_create(&table, &mut oversized, |_| Ok(info)),
+            Err(VfsError::InvalidInput)
+        );
+
+        // Foreign / unknown local handle is rejected without calling the driver.
+        let mut foreign = RknpuMemCreate {
+            handle: local + 1,
+            size: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_existing_mem_create(&table, &mut foreign, |_| {
+                panic!("foreign handle must fail before driver lookup")
+            }),
+            Err(VfsError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn gem_close_and_destroy_share_quarantine_safe_handle_removal() {
+        let mut table = HandleTable::new();
+        let local = table.insert(55, 0x1000_0000, 0x2000).unwrap();
+
+        // Quarantined device must keep the handle tracked in HandleTable.
+        assert_eq!(
+            destroy_local_handle_in(&mut table, local, |global| {
+                assert_eq!(global, 55);
+                Err(rknpu::Error::Quarantined)
+            }),
+            Err(VfsError::Io)
+        );
+        assert_eq!(table.global_handle(local), Ok(55));
+
+        // Successful destroy removes the local handle.
+        assert_eq!(
+            destroy_local_handle_in(&mut table, local, |global| {
+                assert_eq!(global, 55);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(table.global_handle(local), Err(VfsError::InvalidInput));
+    }
+
+    #[test]
+    fn exported_gem_buffer_implements_dmabuf_sync_stat_open_flags_and_unified_resolver() {
+        use core::sync::atomic::AtomicUsize;
+
+        use crate::file::dmabuf::{
+            DMA_BUF_SYNC_END, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_WRITE, file_as_contiguous_dmabuf,
+        };
+
+        #[derive(Default)]
+        struct SpySync {
+            to_dev: AtomicUsize,
+            from_dev: AtomicUsize,
+        }
+        impl ImportedSyncOps for SpySync {
+            fn prepare_for_device(&self, _offset: usize, len: usize) {
+                self.to_dev.fetch_add(len, Ordering::SeqCst);
+            }
+            fn complete_for_cpu(&self, _offset: usize, len: usize) {
+                self.from_dev.fetch_add(len, Ordering::SeqCst);
+            }
+        }
+
+        let spy = Arc::new(SpySync::default());
+        let range = PhysAddrRange::from_start_size(0x4000_0000.into(), 0x4000);
+        let exported = Arc::new(ExportedGemBuffer::with_sync(
+            range,
+            0xffff_8000_0000,
+            GemCachePolicy::Cacheable,
+            Some(spy.clone()),
+            spy.clone(),
+        ));
+
+        assert_eq!(exported.open_flags(), O_RDWR);
+        assert_eq!(exported.stat().unwrap().size, 0x4000);
+        assert!(exported.sync(0).is_err());
+        assert!(exported.sync(DMA_BUF_SYNC_END).is_err());
+        exported.sync(DMA_BUF_SYNC_READ).unwrap();
+        exported.sync(DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END).unwrap();
+        exported.sync(DMA_BUF_SYNC_WRITE).unwrap();
+        exported
+            .sync(DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END)
+            .unwrap();
+        assert_eq!(spy.from_dev.load(Ordering::SeqCst), 0x8000);
+        assert_eq!(spy.to_dev.load(Ordering::SeqCst), 0x4000);
+
+        let as_file: Arc<dyn FileLike> = exported;
+        let resolved = file_as_contiguous_dmabuf(as_file)
+            .expect("ExportedGemBuffer must resolve via unified ContiguousDmaBuf");
+        assert_eq!(resolved.dma_phys_base(), 0x4000_0000);
+        assert_eq!(resolved.dma_size(), 0x4000);
+        assert_eq!(resolved.dma_cpu_base(), Some(0xffff_8000_0000));
+        assert_eq!(resolved.dma_coherency(), DmaCoherencyKind::Cached);
+        let ops = resolved
+            .dma_sync_ops()
+            .expect("cached ExportedGemBuffer must expose DmaCacheSync");
+        ops.sync_for_device(0, 0x1000);
+        ops.sync_for_cpu(0, 0x1000);
+        assert_eq!(spy.to_dev.load(Ordering::SeqCst), 0x5000);
+        assert_eq!(spy.from_dev.load(Ordering::SeqCst), 0x9000);
+
+        // Any backing with `sync_ops: Some(_)` (including NonCacheable / WriteCombine
+        // OwnedGems backed by cached ContiguousArray RAM) must map PhysicalCached to
+        // prevent ARM64 mismatched memory-attribute aliasing. Only coherent backings
+        // (`sync_ops: None`) map Physical.
+        for policy in [
+            GemCachePolicy::Cacheable,
+            GemCachePolicy::NonCacheable,
+            GemCachePolicy::WriteCombine,
+        ] {
+            let owned_like = ExportedGemBuffer::with_sync(
+                range,
+                0xffff_8000_0000,
+                policy,
+                Some(spy.clone()),
+                spy.clone(),
+            );
+            assert!(matches!(
+                owned_like.device_mmap_kind(),
+                DeviceMmap::PhysicalCached(actual, Some(_)) if actual == range
+            ));
+        }
+
+        let coherent_export = ExportedGemBuffer::with_sync(
+            range,
+            0xffff_9000_0000,
+            GemCachePolicy::NonCacheable,
+            None,
+            Arc::new(()),
+        );
+        assert!(matches!(
+            coherent_export.device_mmap_kind(),
+            DeviceMmap::Physical(actual, Some(_)) if actual == range
+        ));
+    }
+
+    #[test]
+    fn drm_gem_close_is_write_only_and_never_copies_back() {
+        // `_IOW('d', 0x09, struct drm_gem_close)` -> dir = 1 (`_IOC_WRITE`), no `_IOC_READ`.
+        let gem_close_cmd = (1u32 << 30)
+            | ((mem::size_of::<DrmGemClose>() as u32) << 16)
+            | ((b'd' as u32) << 8)
+            | DRM_IOCTL_GEM_CLOSE_NR;
+        assert_eq!(gem_close_cmd, 0x4008_6409);
+        assert!(!drm_ioctl_reads_back(gem_close_cmd));
+
+        // `_IOWR('d', 0x2e, struct drm_prime_handle)` -> dir = 3 (`_IOC_READ | _IOC_WRITE`).
+        let prime_fd_to_handle_cmd = (3u32 << 30)
+            | ((mem::size_of::<DrmPrimeHande>() as u32) << 16)
+            | ((b'd' as u32) << 8)
+            | DRM_IOCTL_PRIME_FD_TO_HANDLE_NR;
+        assert!(drm_ioctl_reads_back(prime_fd_to_handle_cmd));
     }
 }

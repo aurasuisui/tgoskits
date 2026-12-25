@@ -8,13 +8,11 @@
 //! fd is closed first; it is freed only when both the fd and every mmap drop.
 
 use alloc::{borrow::Cow, boxed::Box, sync::Arc};
-#[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
-use core::ffi::c_int;
-use core::{any::Any, ffi::c_void, mem::size_of, ptr};
+use core::{any::Any, ffi::{c_int, c_void}, mem::size_of, ptr};
 
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange};
 use axpoll::{IoEvents, Pollable};
-use dma_api::{CoherentArray, DmaError};
+use dma_api::{CoherentArray, ContiguousArray, DmaError};
 use kdrm_core::{
     drm_dma_buf_upstream::dma_buf_export,
     drm_prime_upstream::{DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps},
@@ -28,9 +26,88 @@ use drm_kapi::{
 use linux_raw_sys::general::O_RDWR;
 
 use super::{FileLike, Kstat, dma_buf_seek};
-use crate::{StarryError, StarryResult, pseudofs::DeviceMmap, sync::Mutex};
+use crate::{StarryError, StarryResult, mm::UserConstPtr, pseudofs::DeviceMmap, sync::Mutex};
 
 const DMA_BUF_MASK: u64 = u32::MAX as u64;
+
+/// Linux `DMA_BUF_IOCTL_SYNC` (`_IOW('b', 0, __u64)`).
+pub const DMA_BUF_IOCTL_SYNC: u32 = 0x4008_6200;
+/// Linux `DMA_BUF_SET_NAME_A` (`_IOW('b', 1, __u32)` / u64 compat).
+pub const DMA_BUF_SET_NAME_A: u32 = 0x4008_6201;
+/// Linux `DMA_BUF_SET_NAME_B` (`_IOW('b', 4, __u64)`).
+pub const DMA_BUF_SET_NAME_B: u32 = 0x4008_6204;
+/// Linux `DMA_BUF_SYNC_READ`.
+pub const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+/// Linux `DMA_BUF_SYNC_WRITE`.
+pub const DMA_BUF_SYNC_WRITE: u64 = 1 << 1;
+/// Linux `DMA_BUF_SYNC_END` (clear for `DMA_BUF_SYNC_START`).
+pub const DMA_BUF_SYNC_END: u64 = 1 << 2;
+const DMA_BUF_SYNC_VALID_MASK: u64 = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END;
+
+/// Cache coherency class of a shareable contiguous DMA-BUF.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmaCoherencyKind {
+    /// Backing pages are DMA-coherent / uncached; CPU/device cache sync is a no-op.
+    Coherent,
+    /// Backing pages use normal cacheable RAM; explicit CPU/device cache maintenance
+    /// is required across CPU <-> non-coherent DMA boundaries.
+    Cached,
+}
+
+/// Cache-maintenance callbacks for a [`DmaCoherencyKind::Cached`] DMA-BUF.
+///
+/// Implementations must retain the underlying DMA allocation for their lifetime
+/// so importers (e.g., NPU `GemSyncOp`) can execute maintenance outside locks
+/// even after the exporting fd is closed.
+pub trait DmaCacheSync: Send + Sync {
+    /// Clean CPU caches for `[offset, offset + len)` so non-coherent DMA reads see CPU writes.
+    fn sync_for_device(&self, offset: usize, len: usize);
+    /// Invalidate CPU caches for `[offset, offset + len)` so CPU reads see non-coherent DMA writes.
+    fn sync_for_cpu(&self, offset: usize, len: usize);
+}
+
+/// Reusable [`DmaCacheSync`] wrapper around a shared `ContiguousArray<u8>`.
+#[allow(dead_code)]
+pub(crate) struct ContiguousArraySync(pub(crate) Arc<ContiguousArray<u8>>);
+
+impl DmaCacheSync for ContiguousArraySync {
+    fn sync_for_device(&self, offset: usize, len: usize) {
+        let end = offset.saturating_add(len).min(self.0.bytes_len());
+        if offset < end {
+            self.0.prepare_for_device(offset..end);
+        }
+    }
+
+    fn sync_for_cpu(&self, offset: usize, len: usize) {
+        let end = offset.saturating_add(len).min(self.0.bytes_len());
+        if offset < end {
+            self.0.complete_for_cpu(offset..end);
+        }
+    }
+}
+
+/// Validates Linux `DMA_BUF_IOCTL_SYNC` flags and runs cache maintenance when
+/// `sync_ops` is `Some`.
+pub fn validate_and_sync_dmabuf(
+    flags: u64,
+    len: usize,
+    sync_ops: Option<&dyn DmaCacheSync>,
+) -> StarryResult<()> {
+    if (flags & !DMA_BUF_SYNC_VALID_MASK) != 0
+        || (flags & (DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE)) == 0
+    {
+        return Err(StarryError::InvalidInput);
+    }
+    if let Some(ops) = sync_ops {
+        if flags & DMA_BUF_SYNC_END == 0 {
+            ops.sync_for_cpu(0, len);
+        } else if flags & DMA_BUF_SYNC_WRITE != 0 {
+            ops.sync_for_device(0, len);
+        }
+    }
+    Ok(())
+}
 
 #[cfg(feature = "vdpu383")]
 mod vdpu_frame;
@@ -143,13 +220,6 @@ impl DmaBufFile {
     }
 
     /// Physical base address.
-    #[cfg(any(
-        feature = "jpeg",
-        feature = "vdpu383",
-        feature = "rknpu",
-        feature = "rga",
-        all(test, not(axtest))
-    ))]
     pub fn phys_base(&self) -> usize {
         self.alloc.dma.dma_addr().as_u64() as usize
     }
@@ -158,7 +228,6 @@ impl DmaBufFile {
     ///
     /// Accelerator import paths use this to bound-check every imported buffer before
     /// an MMU-off DMA (a plane must not address past its buffer).
-    #[cfg(any(feature = "jpeg", feature = "vdpu383", feature = "rknpu", feature = "rga"))]
     pub fn size(&self) -> usize {
         self.alloc.size
     }
@@ -284,28 +353,26 @@ impl Drop for DmaBufFile {
     }
 }
 
-/// A physically-contiguous, device-reachable DMA buffer that the accelerator
-/// dev-nodes (JPU / RGA / NPU) can share by fd for zero-copy. The RK3588 engines
-/// run IOMMU-bypassed, so the physical base is exactly what they program into
-/// their address registers.
-///
-/// Consumed by the NPU import path (card1 `PRIME_FD_TO_HANDLE`), which needs the
-/// CPU base and a lifetime retainer; the jpeg-only `/dev/mpp_service` path uses
-/// the inherent [`DmaBufFile::phys_base`] instead, so this is gated on `rknpu`.
-#[cfg(feature = "rknpu")]
-pub trait ContiguousDmaBuf {
+/// A physically-contiguous, device-reachable DMA buffer that accelerator and
+/// media dev-nodes (JPU / VDPU383 / RGA / NPU / UVC) can share by fd for
+/// zero-copy across IOMMU-bypassed engines.
+#[allow(dead_code)]
+pub trait ContiguousDmaBuf: Send + Sync {
     /// Device-reachable physical/bus base address.
     fn dma_phys_base(&self) -> usize;
     /// Allocation length in bytes.
     fn dma_size(&self) -> usize;
-    /// Kernel CPU virtual base, if the buffer is CPU-mapped (the coherent heap is).
+    /// Kernel CPU virtual base, if the buffer is CPU-mapped.
     fn dma_cpu_base(&self) -> Option<usize>;
+    /// Cache coherency model of the backing allocation.
+    fn dma_coherency(&self) -> DmaCoherencyKind;
+    /// Cache-maintenance hooks for [`DmaCoherencyKind::Cached`] buffers (`None` if coherent).
+    fn dma_sync_ops(&self) -> Option<Arc<dyn DmaCacheSync>>;
     /// A type-erased owner whose lifetime keeps the pages alive; an importer
     /// stores it so the buffer cannot be freed while another engine references it.
     fn dma_retainer(&self) -> Arc<dyn Any + Send + Sync>;
 }
 
-#[cfg(feature = "rknpu")]
 impl ContiguousDmaBuf for DmaBufFile {
     fn dma_phys_base(&self) -> usize {
         self.phys_base()
@@ -319,21 +386,54 @@ impl ContiguousDmaBuf for DmaBufFile {
         Some(self.alloc.dma.as_ptr().as_ptr() as usize)
     }
 
+    fn dma_coherency(&self) -> DmaCoherencyKind {
+        DmaCoherencyKind::Coherent
+    }
+
+    fn dma_sync_ops(&self) -> Option<Arc<dyn DmaCacheSync>> {
+        None
+    }
+
     fn dma_retainer(&self) -> Arc<dyn Any + Send + Sync> {
         self.alloc.clone()
     }
 }
 
-/// Resolve a userspace dma-buf fd to its backing contiguous allocation. Returns
-/// `None` if the fd is not one of our shareable contiguous buffers (e.g. a
-/// socket, pipe, or regular file) — callers reject with `EINVAL`.
-///
-/// This is the single seam every accelerator node uses to turn an fd into a
-/// physical address, so JPU / RGA / NPU all resolve shared buffers identically.
-#[cfg(any(feature = "jpeg", feature = "rknpu", feature = "rga"))]
+/// Resolve a coherent-only `/dev/dma_heap` [`DmaBufFile`] from a userspace fd.
+/// Kept for legacy coherent-only importers (e.g. RK3588 JPEG decode).
+#[cfg(any(feature = "jpeg", feature = "rga"))]
 pub fn resolve_contiguous_dmabuf(fd: c_int) -> Option<Arc<DmaBufFile>> {
     let file = super::get_file_like(fd).ok()?;
     file.downcast_arc::<DmaBufFile>().ok()
+}
+
+/// Convert any Starry [`FileLike`] backed by a contiguous DMA-BUF (`DmaBufFile`,
+/// `VdpuFrame`, exported NPU GEM, or V4L2 exported buffer) into its unified
+/// cache-aware [`ContiguousDmaBuf`] interface.
+pub fn file_as_contiguous_dmabuf(file: Arc<dyn FileLike>) -> Option<Arc<dyn ContiguousDmaBuf>> {
+    if let Ok(buf) = file.clone().downcast_arc::<DmaBufFile>() {
+        return Some(buf);
+    }
+    #[cfg(feature = "vdpu383")]
+    if let Ok(frame) = file.clone().downcast_arc::<VdpuFrame>() {
+        return Some(frame);
+    }
+    #[cfg(feature = "rknpu")]
+    if let Ok(gem) = file
+        .clone()
+        .downcast_arc::<crate::pseudofs::dev::card1::ExportedGemBuffer>()
+    {
+        return Some(gem);
+    }
+    None
+}
+
+/// Resolve any cache-aware shareable contiguous DMA-BUF fd (`DmaBufFile`,
+/// `VdpuFrame`, exported NPU GEM, or V4L2 exported buffer).
+#[allow(dead_code)]
+pub fn resolve_any_contiguous_dmabuf(fd: c_int) -> Option<Arc<dyn ContiguousDmaBuf>> {
+    let file = super::get_file_like(fd).ok()?;
+    file_as_contiguous_dmabuf(file)
 }
 
 impl Pollable for DmaBufFile {
@@ -387,15 +487,19 @@ impl FileLike for DmaBufFile {
 
     fn ioctl(
         &self,
-        _current: &crate::task::UserTaskRef,
+        current: &crate::task::UserTaskRef,
         cmd: u32,
-        _arg: usize,
+        arg: usize,
     ) -> StarryResult<usize> {
         // `CoherentArray` already provides uncached/coherent access, so Linux
-        // `DMA_BUF_IOCTL_SYNC` (`_IOW('b', 0, u64)` = 0x40086200) and
-        // `DMA_BUF_SET_NAME` (`_IOW('b', 1/4, u64)`) succeed without cache ops.
+        // `DMA_BUF_IOCTL_SYNC` validates flags and returns without cache ops.
         match cmd {
-            0x4008_6200 | 0x4008_6201 | 0x4008_6204 => Ok(0),
+            DMA_BUF_IOCTL_SYNC => {
+                let flags = UserConstPtr::<u64>::from(arg).read(current)?;
+                validate_and_sync_dmabuf(flags, self.alloc.size, None)?;
+                Ok(0)
+            }
+            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => Ok(0),
             _ => Err(StarryError::NotATty),
         }
     }
@@ -572,5 +676,113 @@ mod tests {
         assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
         drop(mmap_owner);
         assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unified_dmabuf_resolver_distinguishes_coherent_and_cached_exporters() {
+        struct LocalTestDma {
+            cleaned: AtomicUsize,
+            invalidated: AtomicUsize,
+        }
+        impl DmaOp for LocalTestDma {
+            fn page_size(&self) -> usize {
+                PAGE_SIZE_4K
+            }
+            unsafe fn alloc_contiguous(
+                &self,
+                _constraints: DmaConstraints,
+                layout: Layout,
+            ) -> Option<DmaAllocHandle> {
+                let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+                Some(unsafe { DmaAllocHandle::new(ptr, ptr, 0x4000_u64.into(), layout) })
+            }
+            unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+                unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+            }
+            fn flush(&self, _addr: NonNull<u8>, size: usize) {
+                self.cleaned.fetch_add(size, Ordering::SeqCst);
+            }
+            fn invalidate(&self, _addr: NonNull<u8>, size: usize) {
+                self.invalidated.fetch_add(size, Ordering::SeqCst);
+            }
+            unsafe fn alloc_coherent(
+                &self,
+                _constraints: DmaConstraints,
+                layout: Layout,
+            ) -> Option<DmaAllocHandle> {
+                let ptr = NonNull::new(unsafe { alloc_zeroed(layout) })?;
+                Some(unsafe { DmaAllocHandle::new(ptr, ptr, 0x2000_u64.into(), layout) })
+            }
+            unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) -> Result<(), DmaError> {
+                unsafe { dealloc(handle.as_ptr().as_ptr(), handle.layout()) };
+                Ok(())
+            }
+            unsafe fn map_streaming(
+                &self,
+                _constraints: DmaConstraints,
+                _addr: NonNull<u8>,
+                _size: NonZeroUsize,
+                _direction: DmaDirection,
+            ) -> Result<DmaMapHandle, DmaError> {
+                Err(DmaError::NoMemory)
+            }
+            unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
+        }
+
+        let local_dma = Box::leak(Box::new(LocalTestDma {
+            cleaned: AtomicUsize::new(0),
+            invalidated: AtomicUsize::new(0),
+        }));
+        let device = DeviceDma::new(
+            dma_api::DmaDeviceInfo::new(
+                dma_api::DmaDomainId::Direct,
+                dma_api::DmaCoherency::NonCoherent,
+                dma_api::DmaConstraints::new(DMA_BUF_MASK),
+            ),
+            local_dma,
+        );
+
+        let heap: Arc<dyn FileLike> =
+            Arc::new(DmaBufFile::alloc_with_device(PAGE_SIZE_4K, &device).unwrap());
+        let resolved_heap = file_as_contiguous_dmabuf(heap).expect("DmaBufFile must resolve");
+        assert_eq!(resolved_heap.dma_phys_base(), 0x2000);
+        assert_eq!(resolved_heap.dma_size(), PAGE_SIZE_4K);
+        assert!(resolved_heap.dma_cpu_base().is_some());
+        assert_eq!(resolved_heap.dma_coherency(), DmaCoherencyKind::Coherent);
+        assert!(resolved_heap.dma_sync_ops().is_none());
+
+        #[cfg(feature = "vdpu383")]
+        {
+            let frame: Arc<dyn FileLike> =
+                Arc::new(VdpuFrame::alloc_with_device(PAGE_SIZE_4K, &device).unwrap());
+            let resolved_frame = file_as_contiguous_dmabuf(frame).expect("VdpuFrame must resolve");
+            assert_eq!(resolved_frame.dma_phys_base(), 0x4000);
+            assert_eq!(resolved_frame.dma_size(), PAGE_SIZE_4K);
+            assert!(resolved_frame.dma_cpu_base().is_some());
+            assert_eq!(resolved_frame.dma_coherency(), DmaCoherencyKind::Cached);
+            let ops = resolved_frame
+                .dma_sync_ops()
+                .expect("VdpuFrame must expose cache sync ops");
+            ops.sync_for_cpu(0, PAGE_SIZE_4K);
+            ops.sync_for_device(0, PAGE_SIZE_4K);
+            assert_eq!(local_dma.invalidated.load(Ordering::SeqCst), PAGE_SIZE_4K);
+            // Initial zero-fill clean + explicit sync_for_device.
+            assert_eq!(local_dma.cleaned.load(Ordering::SeqCst), 2 * PAGE_SIZE_4K);
+        }
+
+        // Flag validator rejects invalid bits and empty direction masks.
+        for bad in [0, DMA_BUF_SYNC_END, 1 << 3, u64::MAX] {
+            assert!(validate_and_sync_dmabuf(bad, PAGE_SIZE_4K, None).is_err());
+        }
+        for good in [
+            DMA_BUF_SYNC_READ,
+            DMA_BUF_SYNC_WRITE,
+            DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE,
+            DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END,
+            DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END,
+            DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END,
+        ] {
+            assert!(validate_and_sync_dmabuf(good, PAGE_SIZE_4K, None).is_ok());
+        }
     }
 }

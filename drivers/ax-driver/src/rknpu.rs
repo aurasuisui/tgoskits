@@ -18,9 +18,9 @@ use rdrive::{
     register::ProbeFdt,
 };
 pub use rockchip_npu::{
-    CoreCompletionWaiter, GemBufferInfo, GemCachePolicy, GemOwner, RKNPU_CORE_AUTO_MASK,
-    RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RKNPU_JOB_NONBLOCK, RKNPU_MAX_CORES,
-    RknpuAction, RknpuTask, SubmitDeadline,
+    CoreCompletionWaiter, GemBufferInfo, GemCachePolicy, GemOwner, ImportedSyncOps,
+    RKNPU_CORE_AUTO_MASK, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RKNPU_JOB_NONBLOCK,
+    RKNPU_MAX_CORES, RKNPU_MEM_CACHEABLE, RknpuAction, RknpuTask, SubmitDeadline,
     ioctrl::{RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit},
 };
 use rockchip_npu::{
@@ -1623,6 +1623,17 @@ pub fn buffer_retainer(handle: u32) -> Result<Arc<dyn Any + Send + Sync>, Error>
     with_gem(|gem| gem.buffer_retainer(handle).ok_or(Error::NotFound))
 }
 
+/// Returns cache-maintenance hooks for `handle` if its backing memory is
+/// cacheable, or `None` when backed by a DMA-coherent import.
+pub fn buffer_sync_ops(handle: u32) -> Result<Option<Arc<dyn ImportedSyncOps>>, Error> {
+    with_gem(|gem| {
+        if gem.get_buffer_info(handle).is_none() {
+            return Err(Error::NotFound);
+        }
+        Ok(gem.buffer_sync_ops(handle))
+    })
+}
+
 pub fn submit(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> Result<(), Error> {
     let runtime = get_runtime()?;
     runtime.submit_with_clock(
@@ -1732,12 +1743,18 @@ pub fn submit_layout(requested_mask: u32) -> Result<(u32, usize), Error> {
 }
 
 pub fn mem_create(owner: &GemOwner, args: &mut RknpuMemCreate) -> Result<(), Error> {
-    with_gem(|gem| {
-        gem.create(owner, args).map_err(|error| match error {
-            RknpuError::OutOfMemory => Error::NoMemory,
-            _ => Error::InvalidData,
-        })
-    })
+    let init_sync = with_gem(|gem| {
+        gem.create_and_prepare_init_sync(owner, args)
+            .map_err(|error| match error {
+                RknpuError::OutOfMemory => Error::NoMemory,
+                _ => Error::InvalidData,
+            })
+    })?;
+    // Clean the initial zero-fill outside `runtime.gem` lock so a later dirty
+    // cache eviction cannot overwrite DMA writes into a PRIME-exported buffer,
+    // without holding the GEM spinlock across cache maintenance.
+    init_sync.execute();
+    Ok(())
 }
 
 /// Import an externally-owned, physically-contiguous buffer (resolved from a
@@ -1751,7 +1768,21 @@ pub fn mem_import(
     flags: u32,
     retainer: Arc<dyn Any + Send + Sync>,
 ) -> Result<u32, Error> {
-    with_gem(|gem| Ok(gem.import(dma_addr, obj_addr, size, flags, retainer)))
+    mem_import_with_sync(dma_addr, obj_addr, size, flags, retainer, None)
+}
+
+/// Import an externally-owned, physically-contiguous buffer with optional
+/// cache-maintenance hooks for cacheable exporters (`VdpuFrame`, exported NPU
+/// GEM, or cached V4L2 buffers).
+pub fn mem_import_with_sync(
+    dma_addr: u64,
+    obj_addr: usize,
+    size: usize,
+    flags: u32,
+    retainer: Arc<dyn Any + Send + Sync>,
+    sync_ops: Option<Arc<dyn ImportedSyncOps>>,
+) -> Result<u32, Error> {
+    with_gem(|gem| Ok(gem.import_with_sync(dma_addr, obj_addr, size, flags, retainer, sync_ops)))
 }
 
 pub fn mem_sync(args: &mut RknpuMemSync) -> Result<(), Error> {

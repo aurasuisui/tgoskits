@@ -11,10 +11,10 @@ use crate::{
     ioctrl::{RknpuMemCreate, RknpuMemSync},
 };
 
-const RKNPU_MEM_CACHEABLE: u32 = 1 << 1;
-const RKNPU_MEM_WRITE_COMBINE: u32 = 1 << 2;
-const RKNPU_MEM_SYNC_TO_DEVICE: u32 = 1 << 0;
-const RKNPU_MEM_SYNC_FROM_DEVICE: u32 = 1 << 1;
+pub const RKNPU_MEM_CACHEABLE: u32 = 1 << 1;
+pub const RKNPU_MEM_WRITE_COMBINE: u32 = 1 << 2;
+pub const RKNPU_MEM_SYNC_TO_DEVICE: u32 = 1 << 0;
+pub const RKNPU_MEM_SYNC_FROM_DEVICE: u32 = 1 << 1;
 const RKNPU_MEM_SYNC_DIR_MASK: u32 = RKNPU_MEM_SYNC_TO_DEVICE | RKNPU_MEM_SYNC_FROM_DEVICE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,17 +144,46 @@ impl core::ops::Deref for OwnedGem {
     }
 }
 
+/// Cache-maintenance hooks for a cacheable (non-coherent) externally imported
+/// DMA buffer (such as a `VdpuFrame`, exported NPU GEM, or cached V4L2 buffer).
+///
+/// Implementations must retain the underlying DMA allocation for their own
+/// lifetime so [`GemSyncOp::execute`] can run outside the [`GemPool`] lock even
+/// if the handle or exporting fd is closed concurrently.
+pub trait ImportedSyncOps: Send + Sync {
+    fn prepare_for_device(&self, offset: usize, len: usize);
+    fn complete_for_cpu(&self, offset: usize, len: usize);
+}
+
+impl ImportedSyncOps for OwnedGem {
+    fn prepare_for_device(&self, offset: usize, len: usize) {
+        let end = offset.saturating_add(len).min(self.data.bytes_len());
+        if offset < end {
+            self.data.prepare_for_device(offset..end);
+        }
+    }
+
+    fn complete_for_cpu(&self, offset: usize, len: usize) {
+        let end = offset.saturating_add(len).min(self.data.bytes_len());
+        if offset < end {
+            self.data.complete_for_cpu(offset..end);
+        }
+    }
+}
+
 /// An externally-owned buffer imported by dma-buf fd (e.g. from `/dev/dma_heap`,
-/// the same buffer a vendor lib hands across engines for zero-copy). The NPU runs
-/// IOMMU-bypassed, so `dma_addr` is the device-reachable physical base; `obj_addr`
-/// is the exporter's kernel CPU virtual base (for `mmap`). `retainer` keeps the
-/// exporting allocation alive for as long as this handle exists (UAF guard).
+/// `VdpuFrame`, exported NPU GEM, or V4L2 DMA-BUF). The NPU runs IOMMU-bypassed,
+/// so `dma_addr` is the device-reachable physical base; `obj_addr` is the
+/// exporter's kernel CPU virtual base (for `mmap` / `MEM_SYNC`). `retainer`
+/// keeps the exporting allocation alive for as long as this handle exists.
+/// `sync_ops` is `Some` for cacheable exporters and `None` for DMA-coherent ones.
 struct ImportedBuffer {
     obj_addr: usize,
     dma_addr: u64,
     size: usize,
     flags: u32,
     retainer: Arc<dyn Any + Send + Sync>,
+    sync_ops: Option<Arc<dyn ImportedSyncOps>>,
 }
 
 /// A GEM handle's backing: either allocated by this pool, or imported by fd.
@@ -175,8 +204,13 @@ impl GemBuffer {
     }
 }
 
+enum SyncBacking {
+    Owned(Arc<OwnedGem>),
+    Imported(Arc<dyn ImportedSyncOps>),
+}
+
 struct GemSyncTarget {
-    data: Arc<OwnedGem>,
+    backing: SyncBacking,
     offset: usize,
     size: usize,
     flags: u32,
@@ -205,21 +239,33 @@ impl GemSyncOp {
     /// synchronized because `ContiguousArray` allocates from normal cached
     /// linear RAM and StarryOS currently maps `PhysicalResolvedPageCapped`
     /// without `MappingFlags::UNCACHED`; skipping maintenance would risk stale
-    /// DMA data on non-coherent hardware such as RK3576. Imported buffers remain
-    /// validated no-ops because coherent dma-heap allocations back them.
+    /// DMA data on non-coherent hardware such as RK3576. Imported buffers
+    /// backed by a cacheable exporter (e.g. `VdpuFrame`, exported NPU GEM, or
+    /// cached V4L2 buffer) carry `sync_ops` and execute the same maintenance;
+    /// coherent dma-heap imports (`sync_ops: None`) remain validated no-ops.
     pub fn execute(self) {
         let Some(target) = self.target else {
             return;
         };
         if target.flags & RKNPU_MEM_SYNC_TO_DEVICE != 0 {
-            target
-                .data
-                .prepare_for_device(target.offset..target.offset + target.size);
+            match &target.backing {
+                SyncBacking::Owned(data) => {
+                    data.prepare_for_device(target.offset, target.size);
+                }
+                SyncBacking::Imported(ops) => {
+                    ops.prepare_for_device(target.offset, target.size);
+                }
+            }
         }
         if target.flags & RKNPU_MEM_SYNC_FROM_DEVICE != 0 {
-            target
-                .data
-                .complete_for_cpu(target.offset..target.offset + target.size);
+            match &target.backing {
+                SyncBacking::Owned(data) => {
+                    data.complete_for_cpu(target.offset, target.size);
+                }
+                SyncBacking::Imported(ops) => {
+                    ops.complete_for_cpu(target.offset, target.size);
+                }
+            }
         }
     }
 }
@@ -256,26 +302,30 @@ fn validate_sync_range(
 fn prepare_sync_buffer(buffer: &GemBuffer, args: &RknpuMemSync) -> Result<GemSyncOp, RknpuError> {
     let (base, buf_len) = buffer.cpu_range();
     let (offset, size) = validate_sync_range(base, buf_len, args)?;
+    let dir_flags = args.flags & RKNPU_MEM_SYNC_DIR_MASK;
+    if dir_flags == 0 || size == 0 {
+        return Ok(GemSyncOp::noop());
+    }
     match buffer {
-        GemBuffer::Owned { data, .. } => {
-            let dir_flags = args.flags & RKNPU_MEM_SYNC_DIR_MASK;
-            if dir_flags == 0 || size == 0 {
-                return Ok(GemSyncOp::noop());
-            }
-            Ok(GemSyncOp {
+        GemBuffer::Owned { data, .. } => Ok(GemSyncOp {
+            target: Some(GemSyncTarget {
+                backing: SyncBacking::Owned(data.clone()),
+                offset,
+                size,
+                flags: dir_flags,
+            }),
+        }),
+        GemBuffer::Imported(imported) => match &imported.sync_ops {
+            Some(ops) => Ok(GemSyncOp {
                 target: Some(GemSyncTarget {
-                    data: data.clone(),
+                    backing: SyncBacking::Imported(ops.clone()),
                     offset,
                     size,
                     flags: dir_flags,
                 }),
-            })
-        }
-        GemBuffer::Imported(_) => {
-            // Imported buffers come from the coherent dma-heap, so there is
-            // nothing to flush/invalidate — sync is a validated no-op.
-            Ok(GemSyncOp::noop())
-        }
+            }),
+            None => Ok(GemSyncOp::noop()),
+        },
     }
 }
 
@@ -390,6 +440,25 @@ impl GemPool {
         Ok(())
     }
 
+    /// Allocates an owned GEM buffer via [`Self::create`] and returns a
+    /// lock-free [`GemSyncOp`] that cleans the initial zero-fill to DRAM once
+    /// the caller drops the [`GemPool`] lock.
+    pub fn create_and_prepare_init_sync(
+        &mut self,
+        owner: &GemOwner,
+        args: &mut RknpuMemCreate,
+    ) -> Result<GemSyncOp, RknpuError> {
+        self.create(owner, args)?;
+        let init_args = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE,
+            reserved: 0,
+            obj_addr: args.obj_addr,
+            offset: 0,
+            size: args.sram_size,
+        };
+        self.prepare_sync_handle(args.handle, &init_args)
+    }
+
     /// Register an externally-owned, physically-contiguous buffer (imported by
     /// dma-buf fd) as a GEM handle, so the existing `MemMap`/`mmap`/submit
     /// resolution chain (all of which funnel through [`Self::get_buffer_info`])
@@ -403,6 +472,21 @@ impl GemPool {
         flags: u32,
         retainer: Arc<dyn Any + Send + Sync>,
     ) -> u32 {
+        self.import_with_sync(dma_addr, obj_addr, size, flags, retainer, None)
+    }
+
+    /// Register an externally-owned, physically-contiguous buffer with optional
+    /// cache-maintenance hooks for cacheable exporters (`VdpuFrame`, exported
+    /// NPU GEM, cached V4L2 buffers).
+    pub fn import_with_sync(
+        &mut self,
+        dma_addr: u64,
+        obj_addr: usize,
+        size: usize,
+        flags: u32,
+        retainer: Arc<dyn Any + Send + Sync>,
+        sync_ops: Option<Arc<dyn ImportedSyncOps>>,
+    ) -> u32 {
         let handle = self.next_handle();
         self.insert_buffer(
             handle,
@@ -412,6 +496,7 @@ impl GemPool {
                 size,
                 flags,
                 retainer,
+                sync_ops,
             }),
         );
         handle
@@ -443,6 +528,16 @@ impl GemPool {
         self.pool.get(&handle).map(|buffer| match buffer {
             GemBuffer::Owned { data, .. } => data.clone() as Arc<dyn Any + Send + Sync>,
             GemBuffer::Imported(buffer) => buffer.retainer.clone(),
+        })
+    }
+
+    /// Returns cache-maintenance hooks for `handle` when its backing memory is
+    /// cacheable (`Owned` GEMs and cacheable `Imported` buffers), or `None` for
+    /// DMA-coherent imports or unknown handles.
+    pub fn buffer_sync_ops(&self, handle: u32) -> Option<Arc<dyn ImportedSyncOps>> {
+        self.pool.get(&handle).and_then(|buffer| match buffer {
+            GemBuffer::Owned { data, .. } => Some(data.clone() as Arc<dyn ImportedSyncOps>),
+            GemBuffer::Imported(buffer) => buffer.sync_ops.clone(),
         })
     }
 
@@ -517,8 +612,13 @@ impl GemPool {
 
     pub fn comfirm_write_all(&mut self) -> Result<(), RknpuError> {
         for buffer in self.pool.values_mut() {
-            if let GemBuffer::Owned { data, .. } = buffer {
-                data.prepare_for_device(0..data.bytes_len());
+            match buffer {
+                GemBuffer::Owned { data, .. } => data.prepare_for_device(0, data.bytes_len()),
+                GemBuffer::Imported(buf) => {
+                    if let Some(ops) = &buf.sync_ops {
+                        ops.prepare_for_device(0, buf.size);
+                    }
+                }
             }
         }
         Ok(())
@@ -526,8 +626,13 @@ impl GemPool {
 
     pub fn prepare_read_all(&mut self) -> Result<(), RknpuError> {
         for buffer in self.pool.values_mut() {
-            if let GemBuffer::Owned { data, .. } = buffer {
-                data.complete_for_cpu(0..data.bytes_len());
+            match buffer {
+                GemBuffer::Owned { data, .. } => data.complete_for_cpu(0, data.bytes_len()),
+                GemBuffer::Imported(buf) => {
+                    if let Some(ops) = &buf.sync_ops {
+                        ops.complete_for_cpu(0, buf.size);
+                    }
+                }
             }
         }
         Ok(())
@@ -1327,6 +1432,7 @@ mod tests {
                 size: 0x1000,
                 flags: 0,
                 retainer,
+                sync_ops: None,
             }),
         );
         assert_eq!(pool.max_buffer_size, 0x2000);
@@ -1349,5 +1455,230 @@ mod tests {
             size: 0x100,
         };
         pool.prepare_sync(&new_range).unwrap().execute();
+    }
+
+    #[derive(Default)]
+    struct MockImportedSync {
+        to_device_calls: AtomicUsize,
+        from_device_calls: AtomicUsize,
+        last_offset: AtomicUsize,
+        last_len: AtomicUsize,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl ImportedSyncOps for MockImportedSync {
+        fn prepare_for_device(&self, offset: usize, len: usize) {
+            self.to_device_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_offset.store(offset, Ordering::SeqCst);
+            self.last_len.store(len, Ordering::SeqCst);
+        }
+
+        fn complete_for_cpu(&self, offset: usize, len: usize) {
+            self.from_device_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_offset.store(offset, Ordering::SeqCst);
+            self.last_len.store(len, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for MockImportedSync {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn cached_imported_buffer_executes_sync_outside_lock_and_pins_backing() {
+        let (mut pool, _op) = noncoherent_sync_pool(16 * 4096, 8);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mock_sync = Arc::new(MockImportedSync {
+            to_device_calls: AtomicUsize::new(0),
+            from_device_calls: AtomicUsize::new(0),
+            last_offset: AtomicUsize::new(0),
+            last_len: AtomicUsize::new(0),
+            dropped: dropped.clone(),
+        });
+        let handle = pool.import_with_sync(
+            0x4000_0000,
+            0x2000_0000,
+            0x4000,
+            RKNPU_MEM_CACHEABLE,
+            mock_sync.clone(),
+            Some(mock_sync.clone()),
+        );
+        assert!(pool.buffer_sync_ops(handle).is_some());
+
+        let sync_args = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE | RKNPU_MEM_SYNC_FROM_DEVICE,
+            reserved: 0,
+            obj_addr: 0x2000_0200,
+            offset: 0x100,
+            size: 0x400,
+        };
+        let prepared = pool.prepare_sync_handle(handle, &sync_args).unwrap();
+        // Destroy handle before running execute(): sync_ops Arc keeps mock alive.
+        pool.destroy(handle);
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(mock_sync);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // Re-check via a second live handle that offsets/counts run accurately.
+        let live_sync = Arc::new(MockImportedSync::default());
+        let h2 = pool.import_with_sync(
+            0x4100_0000,
+            0x2100_0000,
+            0x4000,
+            RKNPU_MEM_CACHEABLE,
+            live_sync.clone(),
+            Some(live_sync.clone()),
+        );
+        let op2 = pool
+            .prepare_sync(&RknpuMemSync {
+                flags: RKNPU_MEM_SYNC_TO_DEVICE | RKNPU_MEM_SYNC_FROM_DEVICE,
+                reserved: 0,
+                obj_addr: 0x2100_0200,
+                offset: 0x100,
+                size: 0x400,
+            })
+            .unwrap();
+        op2.execute();
+        assert_eq!(live_sync.to_device_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(live_sync.from_device_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(live_sync.last_offset.load(Ordering::SeqCst), 0x300);
+        assert_eq!(live_sync.last_len.load(Ordering::SeqCst), 0x400);
+        pool.destroy(h2);
+
+        // Execute and drop the first prepared op -> backing finally drops.
+        prepared.execute();
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn reimported_exported_gem_at_same_cpu_base_never_shadows_cache_sync() {
+        // Regression test for P3 review §5: when an OwnedGem is exported via PRIME
+        // and re-imported at the exact same cpu_base (higher handle ID), descending
+        // handle scans in `cpu_ranges` hit the newer Imported entry first. Because
+        // the re-imported entry carries the OwnedGem's sync_ops, both address-based
+        // and handle-based MEM_SYNC perform real cache maintenance (zero silent skip).
+        let (mut pool, op) = noncoherent_sync_pool(16 * 4096, 8);
+        let owner = owner(16 * 4096, 8);
+        let mut owned_args = RknpuMemCreate {
+            flags: RKNPU_MEM_CACHEABLE,
+            size: 8192,
+            ..Default::default()
+        };
+        pool.create(&owner, &mut owned_args).unwrap();
+        let info = pool.get_buffer_info(owned_args.handle).unwrap();
+        let retainer = pool.buffer_retainer(owned_args.handle).unwrap();
+        let sync_ops = pool
+            .buffer_sync_ops(owned_args.handle)
+            .expect("OwnedGem must export sync_ops");
+
+        let reimported = pool.import_with_sync(
+            info.dma_addr,
+            info.obj_addr,
+            info.size,
+            info.flags,
+            retainer,
+            Some(sync_ops),
+        );
+        assert!(reimported > owned_args.handle);
+
+        let flush_before = op.flush_calls.load(Ordering::SeqCst);
+        let inv_before = op.invalidate_calls.load(Ordering::SeqCst);
+        let sync_req = RknpuMemSync {
+            flags: RKNPU_MEM_SYNC_TO_DEVICE | RKNPU_MEM_SYNC_FROM_DEVICE,
+            reserved: 0,
+            obj_addr: owned_args.obj_addr,
+            offset: 256,
+            size: 1024,
+        };
+        // Address scan hits `reimported` first — must STILL flush & invalidate!
+        pool.prepare_sync(&sync_req).unwrap().execute();
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), flush_before + 1);
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), inv_before + 1);
+        assert_eq!(
+            op.last_flush_addr.load(Ordering::SeqCst),
+            info.obj_addr + 256
+        );
+        assert_eq!(op.last_flush_size.load(Ordering::SeqCst), 1024);
+
+        // Explicit handle sync on the re-imported handle also executes real cache ops.
+        pool.prepare_sync_handle(reimported, &sync_req)
+            .unwrap()
+            .execute();
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), flush_before + 2);
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), inv_before + 2);
+
+        // Even after destroying the original owned handle, the re-imported handle
+        // retains the backing and continues executing real cache maintenance.
+        pool.destroy(owned_args.handle);
+        pool.prepare_sync_handle(reimported, &sync_req)
+            .unwrap()
+            .execute();
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), flush_before + 3);
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), inv_before + 3);
+    }
+
+    #[test]
+    fn create_and_prepare_init_sync_cleans_zero_fill_outside_pool_lock() {
+        let (mut pool, op) = noncoherent_sync_pool(16 * 4096, 8);
+        let owner = owner(16 * 4096, 8);
+        let mut args = RknpuMemCreate {
+            flags: RKNPU_MEM_CACHEABLE,
+            size: 5000,
+            ..Default::default()
+        };
+        let init_sync = pool
+            .create_and_prepare_init_sync(&owner, &mut args)
+            .unwrap();
+        // No flush runs while the pool is mutably borrowed.
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 0);
+        init_sync.execute();
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            op.last_flush_addr.load(Ordering::SeqCst),
+            args.obj_addr as usize
+        );
+        assert_eq!(op.last_flush_size.load(Ordering::SeqCst), 8192);
+    }
+
+    #[test]
+    fn owned_gem_imported_sync_ops_clamps_overflow_and_oob_ranges() {
+        let (mut pool, op) = noncoherent_sync_pool(8 * 4096, 4);
+        let owner = owner(8 * 4096, 4);
+        let mut args = RknpuMemCreate {
+            flags: RKNPU_MEM_CACHEABLE,
+            size: 4096,
+            ..Default::default()
+        };
+        pool.create(&owner, &mut args).unwrap();
+        let sync_ops = pool
+            .buffer_sync_ops(args.handle)
+            .expect("owned GEM must expose ImportedSyncOps");
+
+        // Overflowing `offset + len` clamps cleanly to the buffer tail instead of wrapping/panicking.
+        sync_ops.prepare_for_device(256, usize::MAX);
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            op.last_flush_addr.load(Ordering::SeqCst),
+            args.obj_addr as usize + 256
+        );
+        assert_eq!(op.last_flush_size.load(Ordering::SeqCst), 4096 - 256);
+
+        sync_ops.complete_for_cpu(512, usize::MAX);
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            op.last_invalidate_addr.load(Ordering::SeqCst),
+            args.obj_addr as usize + 512
+        );
+        assert_eq!(op.last_invalidate_size.load(Ordering::SeqCst), 4096 - 512);
+
+        // Out-of-bounds offset or zero length is a safe no-op.
+        sync_ops.prepare_for_device(4096, 64);
+        sync_ops.prepare_for_device(usize::MAX, 64);
+        sync_ops.complete_for_cpu(4096, 64);
+        sync_ops.complete_for_cpu(0, 0);
+        assert_eq!(op.flush_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(op.invalidate_calls.load(Ordering::SeqCst), 1);
     }
 }
