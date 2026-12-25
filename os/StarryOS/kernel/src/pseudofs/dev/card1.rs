@@ -193,6 +193,8 @@ static NPU_IRQ_COUNT: [AtomicU64; RKNPU_MAX_CORES] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
+/// Whether the scheduler WaitQueue wakeup hook has been registered on `rknpu`.
+static NPU_SCHED_WAKER_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// Per-bucket task-context wait queues for contending streams waiting to
 /// acquire NPU cores (`0..RKNPU_MAX_CORES` per fixed core, last bucket for
 /// `AUTO` / multi-core requests).
@@ -203,6 +205,58 @@ static NPU_SCHED_WQ: [WaitQueue; rknpu::SCHED_WAIT_BUCKETS] = [
     WaitQueue::new(),
 ];
 
+/// Lock-free IRQ and WaitQueue registration snapshot exported via `/proc/rknpu`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RknpuIrqStats {
+    pub irq_enabled: [bool; RKNPU_MAX_CORES],
+    pub irq_count: [u64; RKNPU_MAX_CORES],
+    pub sched_waker_registered: bool,
+}
+
+/// Returns the current lock-free RKNPU IRQ and scheduler waker status.
+pub(crate) fn rknpu_irq_stats() -> RknpuIrqStats {
+    RknpuIrqStats {
+        irq_enabled: core::array::from_fn(|idx| NPU_IRQ_ENABLED[idx].load(Ordering::Acquire)),
+        irq_count: core::array::from_fn(|idx| NPU_IRQ_COUNT[idx].load(Ordering::Relaxed)),
+        sched_waker_registered: NPU_SCHED_WAKER_REGISTERED.load(Ordering::Acquire),
+    }
+}
+
+/// Formats lock-free RKNPU IRQ, WaitQueue, and telemetry status for `/proc/rknpu`.
+pub(crate) fn format_rknpu_proc_status(
+    available: bool,
+    irq_stats: RknpuIrqStats,
+    telemetry: Option<rknpu::TelemetrySnapshot>,
+) -> alloc::string::String {
+    let snap = telemetry.unwrap_or_default();
+    alloc::format!(
+        "available: {}\nquarantined: {}\nsched_waker_registered: {}\ncore0_irq_enabled: {}\ncore0_irq_count: {}\ncore1_irq_enabled: {}\ncore1_irq_count: {}\ncore2_irq_enabled: {}\ncore2_irq_count: {}\nsubmit_total: {}\nsubmit_ok: {}\nwait_contentions: {}\nwait_ns_total: {}\ntimeout_recoveries: {}\n",
+        available,
+        snap.quarantined,
+        irq_stats.sched_waker_registered,
+        irq_stats.irq_enabled[0],
+        irq_stats.irq_count[0],
+        irq_stats.irq_enabled[1],
+        irq_stats.irq_count[1],
+        irq_stats.irq_enabled[2],
+        irq_stats.irq_count[2],
+        snap.submit_total,
+        snap.submit_ok,
+        snap.wait_contentions,
+        snap.wait_ns_total,
+        snap.timeout_recoveries,
+    )
+}
+
+/// Renders the live `/proc/rknpu` diagnostic view without acquiring any lock.
+pub(crate) fn render_rknpu_proc_status() -> alloc::string::String {
+    format_rknpu_proc_status(
+        rknpu::is_available(),
+        rknpu_irq_stats(),
+        rknpu::telemetry_snapshot(),
+    )
+}
+
 fn wake_npu_scheduler_buckets(bucket_mask: u32) {
     for (idx, wq) in NPU_SCHED_WQ.iter().enumerate() {
         if bucket_mask & (1u32 << idx) != 0 {
@@ -211,20 +265,34 @@ fn wake_npu_scheduler_buckets(bucket_mask: u32) {
     }
 }
 
-fn handle_rknpu_irq_event(
-    core_idx: usize,
+fn handle_rknpu_irq_event_with(
     raw_status: Option<u32>,
+    count_slot: &AtomicU64,
+    status_slot: &AtomicU32,
+    notify_cell: &IrqWaitCell,
 ) -> ax_runtime::hal::irq::IrqReturn {
     let Some(raw_status) = raw_status else {
         return ax_runtime::hal::irq::IrqReturn::Unhandled;
     };
+    count_slot.fetch_add(1, Ordering::Relaxed);
+    status_slot.fetch_or(raw_status, Ordering::Release);
+    let _ = notify_cell.notify();
+    ax_runtime::hal::irq::IrqReturn::Wake
+}
+
+fn handle_rknpu_irq_event(
+    core_idx: usize,
+    raw_status: Option<u32>,
+) -> ax_runtime::hal::irq::IrqReturn {
     if core_idx >= RKNPU_MAX_CORES {
         return ax_runtime::hal::irq::IrqReturn::Unhandled;
     }
-    NPU_IRQ_COUNT[core_idx].fetch_add(1, Ordering::Relaxed);
-    NPU_IRQ_STATUS[core_idx].fetch_or(raw_status, Ordering::Release);
-    let _ = NPU_IRQ_NOTIFY[core_idx].notify();
-    ax_runtime::hal::irq::IrqReturn::Wake
+    handle_rknpu_irq_event_with(
+        raw_status,
+        &NPU_IRQ_COUNT[core_idx],
+        &NPU_IRQ_STATUS[core_idx],
+        &NPU_IRQ_NOTIFY[core_idx],
+    )
 }
 
 fn rknpu_irq_handler(core_idx: usize) -> ax_runtime::hal::irq::IrqReturn {
@@ -298,7 +366,8 @@ impl CoreCompletionWaiter for Card1SubmitWaiter {
         if !self.core_irq_enabled(core_idx) {
             return;
         }
-        NPU_IRQ_STATUS[core_idx].store(0, Ordering::Release);
+        // Drain any stale pending notification before zeroing the latched
+        // status so a late ISR in between cannot leave corrupted status bits.
         if NPU_IRQ_NOTIFY[core_idx].is_pending()
             && let Some(reg) = self.ensure_irq_reg(core_idx)
         {
@@ -310,6 +379,7 @@ impl CoreCompletionWaiter for Card1SubmitWaiter {
                 }
             }
         }
+        NPU_IRQ_STATUS[core_idx].store(0, Ordering::Release);
     }
 
     fn take_irq_status(&mut self, core_idx: usize) -> u32 {
@@ -449,13 +519,26 @@ impl Card1 {
     /// scheduler wait-queue wakeup hooks when hardware is present.
     pub fn new() -> Card1 {
         let irqs = register_rknpu_irqs();
-        let _ = rknpu::register_scheduler_waker(wake_npu_scheduler_buckets);
+        match rknpu::register_scheduler_waker(wake_npu_scheduler_buckets) {
+            Ok(()) => {
+                NPU_SCHED_WAKER_REGISTERED.store(true, Ordering::Release);
+                info!("card1: RKNPU scheduler WaitQueue waker registered");
+            }
+            Err(rknpu::Error::NotFound) => {
+                NPU_SCHED_WAKER_REGISTERED.store(false, Ordering::Release);
+            }
+            Err(err) => {
+                NPU_SCHED_WAKER_REGISTERED.store(false, Ordering::Release);
+                warn!("card1: failed to register RKNPU scheduler WaitQueue waker: {err:?}");
+            }
+        }
         Self { irqs }
     }
 }
 
 impl Drop for Card1 {
     fn drop(&mut self) {
+        NPU_SCHED_WAKER_REGISTERED.store(false, Ordering::Release);
         for (core_idx, slot) in self.irqs.iter_mut().enumerate() {
             if let Some(reg) = slot.take() {
                 NPU_IRQ_ENABLED[core_idx].store(false, Ordering::Release);
@@ -2448,43 +2531,85 @@ mod tests {
 
     #[test]
     fn rknpu_irq_event_handles_unhandled_accumulation_and_drain() {
-        let core_idx = 2;
-        let count_before = NPU_IRQ_COUNT[core_idx].load(Ordering::Relaxed);
-        NPU_IRQ_STATUS[core_idx].store(0, Ordering::Release);
-        assert!(!NPU_IRQ_NOTIFY[core_idx].is_pending());
-
-        // None status (shared IRQ line from another device) must return Unhandled.
+        // Out-of-bounds and None events on global table must return Unhandled
+        // without touching global state.
         assert_eq!(
-            handle_rknpu_irq_event(core_idx, None),
+            handle_rknpu_irq_event(2, None),
             ax_runtime::hal::irq::IrqReturn::Unhandled
         );
         assert_eq!(
             handle_rknpu_irq_event(RKNPU_MAX_CORES, Some(0x3)),
             ax_runtime::hal::irq::IrqReturn::Unhandled
         );
-        assert_eq!(NPU_IRQ_COUNT[core_idx].load(Ordering::Relaxed), count_before);
-        assert_eq!(NPU_IRQ_STATUS[core_idx].load(Ordering::Acquire), 0);
-        assert!(!NPU_IRQ_NOTIFY[core_idx].is_pending());
 
-        // Two consecutive raw status events accumulate via bitwise OR and return Wake.
-        assert_eq!(
-            handle_rknpu_irq_event(core_idx, Some(0x1)),
-            ax_runtime::hal::irq::IrqReturn::Wake
-        );
-        assert_eq!(
-            handle_rknpu_irq_event(core_idx, Some(0x2)),
-            ax_runtime::hal::irq::IrqReturn::Wake
-        );
-        assert_eq!(
-            NPU_IRQ_COUNT[core_idx].load(Ordering::Relaxed),
-            count_before + 2
-        );
-        assert!(NPU_IRQ_NOTIFY[core_idx].is_pending());
+        // Run twice on isolated per-test cells to confirm idempotency and zero
+        // global IrqWaitCell pending pollution.
+        for _ in 0..2 {
+            let count = AtomicU64::new(0);
+            let status = AtomicU32::new(0);
+            let cell = IrqWaitCell::new();
 
+            assert_eq!(
+                handle_rknpu_irq_event_with(None, &count, &status, &cell),
+                ax_runtime::hal::irq::IrqReturn::Unhandled
+            );
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+            assert_eq!(status.load(Ordering::Acquire), 0);
+            assert!(!cell.is_pending());
+
+            assert_eq!(
+                handle_rknpu_irq_event_with(Some(0x1), &count, &status, &cell),
+                ax_runtime::hal::irq::IrqReturn::Wake
+            );
+            assert_eq!(
+                handle_rknpu_irq_event_with(Some(0x2), &count, &status, &cell),
+                ax_runtime::hal::irq::IrqReturn::Wake
+            );
+            assert_eq!(count.load(Ordering::Relaxed), 2);
+            assert_eq!(status.swap(0, Ordering::AcqRel), 0x3);
+            assert_eq!(status.swap(0, Ordering::AcqRel), 0);
+            assert!(cell.is_pending());
+        }
+
+        // Verify Card1SubmitWaiter::take_irq_status atomic swap and bounds.
+        NPU_IRQ_STATUS[2].store(0x300, Ordering::Release);
         let mut waiter = Card1SubmitWaiter::new();
-        assert_eq!(waiter.take_irq_status(core_idx), 0x3);
-        assert_eq!(waiter.take_irq_status(core_idx), 0);
+        assert_eq!(waiter.take_irq_status(2), 0x300);
+        assert_eq!(waiter.take_irq_status(2), 0);
         assert_eq!(waiter.take_irq_status(RKNPU_MAX_CORES), 0);
+    }
+
+    #[test]
+    fn rknpu_proc_status_formats_irq_waker_and_telemetry_fields() {
+        let stats = RknpuIrqStats {
+            irq_enabled: [true, true, false],
+            irq_count: [120, 118, 0],
+            sched_waker_registered: true,
+        };
+        let snap = rknpu::TelemetrySnapshot {
+            submit_total: 238,
+            submit_ok: 238,
+            wait_contentions: 42,
+            wait_ns_total: 12_345,
+            timeout_recoveries: 0,
+            quarantined: false,
+            ..Default::default()
+        };
+        let rendered = format_rknpu_proc_status(true, stats, Some(snap));
+        assert!(rendered.contains("available: true\n"));
+        assert!(rendered.contains("quarantined: false\n"));
+        assert!(rendered.contains("sched_waker_registered: true\n"));
+        assert!(rendered.contains("core0_irq_enabled: true\n"));
+        assert!(rendered.contains("core0_irq_count: 120\n"));
+        assert!(rendered.contains("core1_irq_enabled: true\n"));
+        assert!(rendered.contains("core1_irq_count: 118\n"));
+        assert!(rendered.contains("core2_irq_enabled: false\n"));
+        assert!(rendered.contains("core2_irq_count: 0\n"));
+        assert!(rendered.contains("submit_total: 238\n"));
+        assert!(rendered.contains("submit_ok: 238\n"));
+        assert!(rendered.contains("wait_contentions: 42\n"));
+        assert!(rendered.contains("wait_ns_total: 12345\n"));
+        assert!(rendered.contains("timeout_recoveries: 0\n"));
     }
 
     #[test]
