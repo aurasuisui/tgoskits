@@ -1,12 +1,27 @@
 use alloc::{borrow::Cow, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
-use core::{any::Any, convert::TryFrom, ffi::CStr, mem};
+use core::{
+    any::Any,
+    convert::TryFrom,
+    ffi::CStr,
+    mem,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    time::Duration,
+};
 
 use ax_driver::rknpu::{
-    self, GemCachePolicy, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK,
-    RknpuAction, RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit,
-    RknpuTask,
+    self, CoreCompletionWaiter, GemCachePolicy, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK,
+    RKNPU_CORE2_MASK, RKNPU_MAX_CORES, RknpuAction, RknpuMemCreate, RknpuMemDestroy, RknpuMemMap,
+    RknpuMemSync, RknpuSubmit, RknpuTask, SubmitDeadline, SubmitWaiter,
 };
 use ax_memory_addr::{PhysAddr, PhysAddrRange};
+use ax_std::os::arceos::task::{
+    self as scheduler,
+    sync::{
+        WaitQueue,
+        irq::{IrqRegisterResult, IrqWaitCell, IrqWaitRegistration, IrqWaitToken},
+    },
+    time::MonotonicDeadline,
+};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use bytemuck::{AnyBitPattern, NoUninit};
@@ -24,7 +39,11 @@ use crate::{
     mm::{vm_load, vm_write_slice},
     pseudofs::{
         DeviceOps,
-        dev::drm::{io_size, ioctl_nr, is_driver_ioctl},
+        dev::{
+            IrqRegistration,
+            drm::{io_size, ioctl_nr, is_driver_ioctl},
+            request_shared_disabled,
+        },
         device::DeviceMmap,
     },
     sync::Mutex,
@@ -149,13 +168,300 @@ fn decode_rknpu_action(raw: u32) -> VfsResult<RknpuAction> {
     Ok(action)
 }
 
+/// Per-core hard-IRQ notification cells woken directly by `rknpu_irq_handler`.
+static NPU_IRQ_NOTIFY: [IrqWaitCell; RKNPU_MAX_CORES] = [
+    IrqWaitCell::new(),
+    IrqWaitCell::new(),
+    IrqWaitCell::new(),
+];
+/// Latched raw `PC_INTERRUPT_STATUS` bits captured in hard-IRQ context before
+/// clearing hardware `PC_INTERRUPT_CLEAR`.
+static NPU_IRQ_STATUS: [AtomicU32; RKNPU_MAX_CORES] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+/// Whether hard-IRQ completion handling is active for each hardware core.
+static NPU_IRQ_ENABLED: [AtomicBool; RKNPU_MAX_CORES] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
+/// Cumulative interrupts acknowledged by the RKNPU ISR per core.
+static NPU_IRQ_COUNT: [AtomicU64; RKNPU_MAX_CORES] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+/// Per-bucket task-context wait queues for contending streams waiting to
+/// acquire NPU cores (`0..RKNPU_MAX_CORES` per fixed core, last bucket for
+/// `AUTO` / multi-core requests).
+static NPU_SCHED_WQ: [WaitQueue; rknpu::SCHED_WAIT_BUCKETS] = [
+    WaitQueue::new(),
+    WaitQueue::new(),
+    WaitQueue::new(),
+    WaitQueue::new(),
+];
+
+fn wake_npu_scheduler_buckets(bucket_mask: u32) {
+    for (idx, wq) in NPU_SCHED_WQ.iter().enumerate() {
+        if bucket_mask & (1u32 << idx) != 0 {
+            wq.notify_all();
+        }
+    }
+}
+
+fn handle_rknpu_irq_event(
+    core_idx: usize,
+    raw_status: Option<u32>,
+) -> ax_runtime::hal::irq::IrqReturn {
+    let Some(raw_status) = raw_status else {
+        return ax_runtime::hal::irq::IrqReturn::Unhandled;
+    };
+    if core_idx >= RKNPU_MAX_CORES {
+        return ax_runtime::hal::irq::IrqReturn::Unhandled;
+    }
+    NPU_IRQ_COUNT[core_idx].fetch_add(1, Ordering::Relaxed);
+    NPU_IRQ_STATUS[core_idx].fetch_or(raw_status, Ordering::Release);
+    let _ = NPU_IRQ_NOTIFY[core_idx].notify();
+    ax_runtime::hal::irq::IrqReturn::Wake
+}
+
+fn rknpu_irq_handler(core_idx: usize) -> ax_runtime::hal::irq::IrqReturn {
+    handle_rknpu_irq_event(core_idx, rknpu::ack_irq_from_isr(core_idx))
+}
+
+fn register_rknpu_irqs() -> [Option<IrqRegistration>; RKNPU_MAX_CORES] {
+    let bindings = rknpu::binding_irqs();
+    let mut registrations: [Option<IrqRegistration>; RKNPU_MAX_CORES] = [None, None, None];
+    for (core_idx, binding) in bindings.into_iter().enumerate() {
+        let Some(binding) = binding else {
+            continue;
+        };
+        let irq = match ax_runtime::irq::resolve_binding_irq(binding) {
+            Ok(irq) => irq,
+            Err(err) => {
+                warn!("card1: failed to resolve RKNPU core {core_idx} IRQ: {err:?}");
+                continue;
+            }
+        };
+        let registration =
+            match request_shared_disabled(irq, move |_ctx| rknpu_irq_handler(core_idx)) {
+                Ok(reg) => reg,
+                Err(err) => {
+                    warn!("card1: failed to request RKNPU core {core_idx} IRQ {irq:?}: {err:?}");
+                    continue;
+                }
+            };
+        if let Err(err) = registration.enable() {
+            warn!("card1: failed to enable RKNPU core {core_idx} IRQ {irq:?}: {err:?}");
+            continue;
+        }
+        NPU_IRQ_ENABLED[core_idx].store(true, Ordering::Release);
+        info!("card1: RKNPU core {core_idx} IRQ {irq:?} enabled");
+        registrations[core_idx] = Some(registration);
+    }
+    registrations
+}
+
+struct Card1SubmitWaiter {
+    irq_regs: [Option<IrqWaitRegistration>; RKNPU_MAX_CORES],
+}
+
+impl Card1SubmitWaiter {
+    const fn new() -> Self {
+        Self {
+            irq_regs: [None, None, None],
+        }
+    }
+
+    fn ensure_irq_reg(&mut self, core_idx: usize) -> Option<&IrqWaitRegistration> {
+        if core_idx >= RKNPU_MAX_CORES {
+            return None;
+        }
+        if self.irq_regs[core_idx].is_none() {
+            let thread = scheduler::thread::current::current_thread_handle().ok()?;
+            self.irq_regs[core_idx] = Some(IrqWaitRegistration::new(thread.wake_handle()));
+        }
+        self.irq_regs[core_idx].as_ref()
+    }
+}
+
+impl CoreCompletionWaiter for Card1SubmitWaiter {
+    fn core_irq_enabled(&self, core_idx: usize) -> bool {
+        NPU_IRQ_ENABLED
+            .get(core_idx)
+            .is_some_and(|enabled| enabled.load(Ordering::Acquire))
+    }
+
+    fn before_core_launch(&mut self, core_idx: usize) {
+        if !self.core_irq_enabled(core_idx) {
+            return;
+        }
+        NPU_IRQ_STATUS[core_idx].store(0, Ordering::Release);
+        if NPU_IRQ_NOTIFY[core_idx].is_pending()
+            && let Some(reg) = self.ensure_irq_reg(core_idx)
+        {
+            match NPU_IRQ_NOTIFY[core_idx].register(reg) {
+                IrqRegisterResult::ConsumedPending | IrqRegisterResult::Occupied => {}
+                IrqRegisterResult::Registered(token)
+                | IrqRegisterResult::NotificationInFlight(token) => {
+                    let _ = scheduler::sync::irq::quiesce_irq_wait(token);
+                }
+            }
+        }
+    }
+
+    fn take_irq_status(&mut self, core_idx: usize) -> u32 {
+        NPU_IRQ_STATUS
+            .get(core_idx)
+            .map_or(0, |slot| slot.swap(0, Ordering::AcqRel))
+    }
+
+    fn wait_for_cores(
+        &mut self,
+        inflight_mask: u32,
+        deadline: SubmitDeadline,
+        _now_ns: u64,
+        wait_iters: u64,
+    ) {
+        let mut active_cores = [0usize; RKNPU_MAX_CORES];
+        let mut active_count = 0usize;
+        let mut all_irq_enabled = true;
+        for (core_idx, core_bit) in RKNPU_CORE_MASKS.into_iter().enumerate() {
+            if inflight_mask & core_bit != 0 {
+                if !self.core_irq_enabled(core_idx) {
+                    all_irq_enabled = false;
+                    break;
+                }
+                active_cores[active_count] = core_idx;
+                active_count += 1;
+            }
+        }
+
+        if !all_irq_enabled || active_count == 0 {
+            if wait_iters <= 64 {
+                core::hint::spin_loop();
+            } else {
+                crate::task::yield_now();
+            }
+            return;
+        }
+
+        for &core_idx in &active_cores[..active_count] {
+            if self.ensure_irq_reg(core_idx).is_none() {
+                crate::task::yield_now();
+                return;
+            }
+        }
+
+        let mut tokens: [Option<IrqWaitToken<'static>>; RKNPU_MAX_CORES] = [None, None, None];
+        let mut immediate = false;
+        let mut occupied = false;
+        for (slot, &core_idx) in active_cores[..active_count].iter().enumerate() {
+            let reg = self.irq_regs[core_idx]
+                .as_ref()
+                .expect("IRQ wait registration initialized above");
+            match NPU_IRQ_NOTIFY[core_idx].register(reg) {
+                IrqRegisterResult::Registered(token) => {
+                    tokens[slot] = Some(token);
+                }
+                IrqRegisterResult::NotificationInFlight(token) => {
+                    tokens[slot] = Some(token);
+                    immediate = true;
+                    break;
+                }
+                IrqRegisterResult::ConsumedPending => {
+                    immediate = true;
+                    break;
+                }
+                IrqRegisterResult::Occupied => {
+                    occupied = true;
+                    break;
+                }
+            }
+        }
+
+        if !immediate && !occupied {
+            let wake_deadline =
+                MonotonicDeadline::from_duration(Duration::from_nanos(deadline.expires_at_ns()));
+            let park = WaitQueue::new();
+            let _timed_out = park.wait_until_deadline(wake_deadline, || {
+                tokens[..active_count]
+                    .iter()
+                    .any(|token| token.as_ref().is_some_and(|tok| !tok.is_attached()))
+                    || active_cores[..active_count]
+                        .iter()
+                        .any(|&c| NPU_IRQ_STATUS[c].load(Ordering::Acquire) != 0)
+            });
+        }
+
+        for token in tokens.into_iter().flatten() {
+            let _ = scheduler::sync::irq::quiesce_irq_wait(token);
+        }
+
+        if occupied {
+            crate::task::yield_now();
+        }
+    }
+
+    fn wait_clear(&mut self, wait_iters: u64) {
+        if wait_iters <= 64 {
+            core::hint::spin_loop();
+        } else {
+            crate::task::yield_now();
+        }
+    }
+}
+
+impl SubmitWaiter for Card1SubmitWaiter {
+    fn wait_scheduler(
+        &mut self,
+        bucket: usize,
+        deadline_ns: u64,
+        _now_ns: u64,
+        ready: &dyn Fn() -> bool,
+    ) {
+        let Some(wq) = NPU_SCHED_WQ.get(bucket) else {
+            crate::task::yield_now();
+            return;
+        };
+        let wake_deadline = MonotonicDeadline::from_duration(Duration::from_nanos(deadline_ns));
+        let _timed_out = wq.wait_until_deadline(wake_deadline, ready);
+    }
+
+    fn wait_scheduler_fallback(&mut self, spin_iters: u64, elapsed_ns: u64) {
+        if spin_iters <= 64 && elapsed_ns < 50_000 {
+            core::hint::spin_loop();
+        } else {
+            crate::task::yield_now();
+        }
+    }
+}
+
 /// DRM card1 device implementation
-pub struct Card1;
+pub struct Card1 {
+    irqs: [Option<IrqRegistration>; RKNPU_MAX_CORES],
+}
 
 impl Card1 {
-    /// Creates a new /dev/dri/card1 device.
+    /// Creates a new /dev/dri/card1 device and binds per-core NPU IRQs and
+    /// scheduler wait-queue wakeup hooks when hardware is present.
     pub fn new() -> Card1 {
-        Self
+        let irqs = register_rknpu_irqs();
+        let _ = rknpu::register_scheduler_waker(wake_npu_scheduler_buckets);
+        Self { irqs }
+    }
+}
+
+impl Drop for Card1 {
+    fn drop(&mut self) {
+        for (core_idx, slot) in self.irqs.iter_mut().enumerate() {
+            if let Some(reg) = slot.take() {
+                NPU_IRQ_ENABLED[core_idx].store(false, Ordering::Release);
+                drop(reg);
+            }
+        }
     }
 }
 
@@ -761,16 +1067,12 @@ impl Card1File {
             }
         }
         let mut admission = rknpu::Admission::default();
+        let mut waiter = Card1SubmitWaiter::new();
         // SAFETY: CAP_SYS_RAWIO above authorizes physical-memory access. The
         // per-open operation mutex pins all owned GEM handles across validation,
         // submission and synchronous completion/recovery; tasks is a snapshot.
         let result = unsafe {
-            rknpu::submit_rawio_measured(
-                &mut driver_args,
-                &mut tasks,
-                &mut crate::task::yield_now,
-                &mut admission,
-            )
+            rknpu::submit_rawio_blocking(&mut driver_args, &mut tasks, &mut waiter, &mut admission)
         };
         if (admission.queue_timeout || admission.fault)
             && ACTIVE_MONITORS.load(core::sync::atomic::Ordering::Acquire) != 0
@@ -2142,5 +2444,62 @@ mod tests {
         assert_eq!(edge.max_size, 0x4000);
         assert_eq!(edge.remove(tie), Ok(503));
         assert_eq!(edge.max_size, 0x1000);
+    }
+
+    #[test]
+    fn rknpu_irq_event_handles_unhandled_accumulation_and_drain() {
+        let core_idx = 2;
+        let count_before = NPU_IRQ_COUNT[core_idx].load(Ordering::Relaxed);
+        NPU_IRQ_STATUS[core_idx].store(0, Ordering::Release);
+        assert!(!NPU_IRQ_NOTIFY[core_idx].is_pending());
+
+        // None status (shared IRQ line from another device) must return Unhandled.
+        assert_eq!(
+            handle_rknpu_irq_event(core_idx, None),
+            ax_runtime::hal::irq::IrqReturn::Unhandled
+        );
+        assert_eq!(
+            handle_rknpu_irq_event(RKNPU_MAX_CORES, Some(0x3)),
+            ax_runtime::hal::irq::IrqReturn::Unhandled
+        );
+        assert_eq!(NPU_IRQ_COUNT[core_idx].load(Ordering::Relaxed), count_before);
+        assert_eq!(NPU_IRQ_STATUS[core_idx].load(Ordering::Acquire), 0);
+        assert!(!NPU_IRQ_NOTIFY[core_idx].is_pending());
+
+        // Two consecutive raw status events accumulate via bitwise OR and return Wake.
+        assert_eq!(
+            handle_rknpu_irq_event(core_idx, Some(0x1)),
+            ax_runtime::hal::irq::IrqReturn::Wake
+        );
+        assert_eq!(
+            handle_rknpu_irq_event(core_idx, Some(0x2)),
+            ax_runtime::hal::irq::IrqReturn::Wake
+        );
+        assert_eq!(
+            NPU_IRQ_COUNT[core_idx].load(Ordering::Relaxed),
+            count_before + 2
+        );
+        assert!(NPU_IRQ_NOTIFY[core_idx].is_pending());
+
+        let mut waiter = Card1SubmitWaiter::new();
+        assert_eq!(waiter.take_irq_status(core_idx), 0x3);
+        assert_eq!(waiter.take_irq_status(core_idx), 0);
+        assert_eq!(waiter.take_irq_status(RKNPU_MAX_CORES), 0);
+    }
+
+    #[test]
+    fn card1_submit_waiter_reports_irq_enabled_and_clears_status_before_launch() {
+        let core_idx = 1;
+        let prev = NPU_IRQ_ENABLED[core_idx].swap(true, Ordering::AcqRel);
+        NPU_IRQ_STATUS[core_idx].store(0xc, Ordering::Release);
+
+        let mut waiter = Card1SubmitWaiter::new();
+        assert!(waiter.core_irq_enabled(core_idx));
+        assert!(!waiter.core_irq_enabled(RKNPU_MAX_CORES));
+
+        waiter.before_core_launch(core_idx);
+        assert_eq!(NPU_IRQ_STATUS[core_idx].load(Ordering::Acquire), 0);
+
+        NPU_IRQ_ENABLED[core_idx].store(prev, Ordering::Release);
     }
 }

@@ -301,6 +301,7 @@ impl Activity {
 /// Shared only for accounting, never held across a submission or a rail access.
 pub(super) struct Meter {
     activity: RawSpinLock<Activity>,
+    on_state_change: RawSpinLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     clock: fn() -> u64,
 }
 
@@ -325,6 +326,17 @@ impl Meter {
             return Err(Error::Quarantined);
         }
         Ok(())
+    }
+
+    pub(super) fn set_state_change_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_state_change.lock() = Some(hook);
+    }
+
+    fn notify_state_change(&self) {
+        let hook = self.on_state_change.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(super) fn admission_epoch(&self) -> Result<u64, Error> {
@@ -378,6 +390,7 @@ impl<H: Hardware> Governor<H> {
             hw,
             meter: Arc::new(Meter {
                 activity: RawSpinLock::new(Activity::default()),
+                on_state_change: RawSpinLock::new(None),
                 clock,
             }),
             worker: Weak::new(),
@@ -400,37 +413,46 @@ impl<H: Hardware> Governor<H> {
     fn switch(&mut self, target: Point, new_worker: bool) -> Result<(), Error> {
         let result = transition(&mut self.hw, target.hz, self.max_hz, &self.meter);
         // Commit under the same short lock as quarantine, after all I/O.
-        let mut activity = self.meter.activity.lock();
-        if activity.quarantined {
-            self.worker = Weak::new();
-            return Err(Error::Quarantined);
-        }
-        match result {
-            Ok(point) => {
-                self.point = point;
-                activity.suspended = false;
-                // Repeated SetFreq calls must not starve an active window.
-                if new_worker {
-                    self.previous_ns = (self.meter.clock)();
-                    activity.advance(self.previous_ns);
-                    activity.busy_ns = [0; 2];
-                    self.quiet = 0;
-                }
-                Ok(())
-            }
-            Err(error) => {
-                // Leave the last confirmed safe ordering intact. Do not issue
-                // another write blindly or admit work until a validated request.
-                if !activity.suspended {
-                    // A successful restart clears the pause but never revives
-                    // a request that was waiting when the rail failed.
-                    activity.suspension_epoch = activity.suspension_epoch.wrapping_add(1);
-                    activity.suspended = true;
-                }
+        let (outcome, state_changed) = {
+            let mut activity = self.meter.activity.lock();
+            if activity.quarantined {
                 self.worker = Weak::new();
-                Err(error)
+                return Err(Error::Quarantined);
             }
+            match result {
+                Ok(point) => {
+                    self.point = point;
+                    let was_suspended = activity.suspended;
+                    activity.suspended = false;
+                    // Repeated SetFreq calls must not starve an active window.
+                    if new_worker {
+                        self.previous_ns = (self.meter.clock)();
+                        activity.advance(self.previous_ns);
+                        activity.busy_ns = [0; 2];
+                        self.quiet = 0;
+                    }
+                    (Ok(()), was_suspended)
+                }
+                Err(error) => {
+                    // Leave the last confirmed safe ordering intact. Do not issue
+                    // another write blindly or admit work until a validated request.
+                    let mut changed = false;
+                    if !activity.suspended {
+                        // A successful restart clears the pause but never revives
+                        // a request that was waiting when the rail failed.
+                        activity.suspension_epoch = activity.suspension_epoch.wrapping_add(1);
+                        activity.suspended = true;
+                        changed = true;
+                    }
+                    self.worker = Weak::new();
+                    (Err(error), changed)
+                }
+            }
+        };
+        if state_changed {
+            self.meter.notify_state_change();
         }
+        outcome
     }
 
     pub(super) fn request(
@@ -1468,5 +1490,98 @@ mod tests {
                 assert_eq!(control.hw.writes, stop_step);
             }
         }
+    }
+
+    #[test]
+    fn blocking_power_suspension_wakes_sleeping_waiters_immediately() {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+
+        let (mut rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let mut control = governor();
+        Arc::get_mut(&mut rt).unwrap().meter = Some(control.meter.clone());
+        rt.attach_meter(&control.meter);
+
+        let env = super::super::tests::MockBlockingEnv::new([true, true, false]);
+        env.install_waker(&rt);
+
+        let _worker = start(&mut control, ACTIVE);
+        let _holder = rt.acquire_cores(1, true, 0, clock, &mut || {}).unwrap();
+
+        let rt_waiter = rt.clone();
+        let env_waiter = env.clone();
+        let waiter_thread = thread::spawn(move || {
+            let mut waiter = env_waiter.waiter();
+            let mut metrics = Admission::default();
+            let res = rt_waiter.acquire_measured_with_waiter(
+                1,
+                false,
+                5000,
+                super::super::tests::test_clock_nanos,
+                &mut waiter,
+                &mut metrics,
+            );
+            assert!(matches!(res, Err(Error::PowerSuspended)));
+            assert!(metrics.queued && !metrics.queue_timeout);
+        });
+
+        let wait_limit = Instant::now() + Duration::from_secs(1);
+        while rt.scheduler.lock().waiters.len() != 1 {
+            assert!(Instant::now() < wait_limit);
+            thread::yield_now();
+        }
+
+        let suspend_start = Instant::now();
+        control.hw.stale = true;
+        assert_eq!(
+            control.request(IDLE.hz, |_| unreachable!()),
+            Err(Error::InvalidData)
+        );
+        waiter_thread.join().unwrap();
+        assert!(
+            suspend_start.elapsed() < Duration::from_millis(500),
+            "power suspension did not wake sleeping queue waiter promptly ({:?})",
+            suspend_start.elapsed()
+        );
+    }
+
+    #[test]
+    fn blocking_build_lease_rejection_wakes_affected_core_bucket() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+
+        let (mut rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let mut control = governor();
+        Arc::get_mut(&mut rt).unwrap().meter = Some(control.meter.clone());
+        let _worker = start(&mut control, ACTIVE);
+
+        let woken_mask = Arc::new(AtomicU32::new(0));
+        let woken_copy = woken_mask.clone();
+        rt.set_sched_waker(super::super::SchedWaker::Dynamic(Arc::new(move |mask| {
+            woken_copy.fetch_or(mask, Ordering::Release);
+        })));
+        woken_mask.store(0, Ordering::Release);
+
+        let epoch = rt.admission_epoch().unwrap();
+        let reserved = rt
+            .try_claim_locked(&mut rt.scheduler.lock(), 1, None, epoch)
+            .unwrap();
+        control.hw.stale = true;
+        assert_eq!(
+            control.request(IDLE.hz, |_| unreachable!()),
+            Err(Error::InvalidData)
+        );
+        let seq_before = rt.sched_seq[0].load(Ordering::Acquire);
+        assert!(matches!(
+            rt.build_lease(reserved, reserved, epoch, clock),
+            Err(Error::PowerSuspended)
+        ));
+        assert!(rt.sched_seq[0].load(Ordering::Acquire) > seq_before);
+        let expected_buckets = (1 << 0) | (1 << super::super::SCHED_BUCKET_MULTI);
+        assert_eq!(
+            woken_mask.load(Ordering::Acquire) & expected_buckets,
+            expected_buckets
+        );
     }
 }

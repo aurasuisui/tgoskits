@@ -84,9 +84,9 @@ pub enum RknpuAction {
 }
 
 pub use ioctrl::{
-    RKNN_NPU_CORE_ALL, RKNPU_JOB_NONBLOCK, RKNPU_MAX_CORES, active_core_count, core_mask_for_index,
-    is_supported_core_mask, normalize_core_mask_with_busy, pick_auto_core_mask, submit_on_cores,
-    supported_core_count,
+    CoreCompletionWaiter, RKNN_NPU_CORE_ALL, RKNPU_JOB_NONBLOCK, RKNPU_MAX_CORES, SubmitDeadline,
+    active_core_count, core_mask_for_index, is_supported_core_mask, normalize_core_mask_with_busy,
+    pick_auto_core_mask, submit_on_cores, submit_with_waiter, supported_core_count,
 };
 
 /// Decomposed parts of [`Rknpu`] for callers that manage GEM allocation and

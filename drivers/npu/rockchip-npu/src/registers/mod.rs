@@ -199,6 +199,24 @@ impl RknpuCore {
         self.pc().interrupt_clear.set(INT_CLEAR_ALL);
         rknpu_fuzz_status(int_status)
     }
+
+    /// Reads the masked interrupt status register and, if non-zero, clears all
+    /// pending interrupt bits on this core.
+    ///
+    /// Returns `None` when no interrupt bit is pending so shared-IRQ dispatchers
+    /// can report an unhandled interrupt. Performs only volatile MMIO accesses
+    /// and barriers, making it safe for lock-free hard-IRQ context while the
+    /// mapped aperture remains valid.
+    pub fn ack_interrupt(&self) -> Option<u32> {
+        let int_status = self.pc().interrupt_status.get();
+        if int_status == 0 {
+            return None;
+        }
+        mb();
+        self.pc().interrupt_clear.set(INT_CLEAR_ALL);
+        mb();
+        Some(int_status)
+    }
 }
 
 #[inline(always)]
