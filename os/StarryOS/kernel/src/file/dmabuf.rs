@@ -401,7 +401,7 @@ impl ContiguousDmaBuf for DmaBufFile {
 
 /// Resolve a coherent-only `/dev/dma_heap` [`DmaBufFile`] from a userspace fd.
 /// Kept for legacy coherent-only importers (e.g. RK3588 JPEG decode).
-#[cfg(any(feature = "jpeg", feature = "rga"))]
+#[cfg(feature = "jpeg")]
 pub fn resolve_contiguous_dmabuf(fd: c_int) -> Option<Arc<DmaBufFile>> {
     let file = super::get_file_like(fd).ok()?;
     file.downcast_arc::<DmaBufFile>().ok()
