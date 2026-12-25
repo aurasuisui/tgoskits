@@ -25,6 +25,7 @@
 //!   - ALSA `sound/` subsystem (separate submission).
 
 mod cpufreq;
+mod devfreq;
 mod thermal;
 
 use alloc::{
@@ -227,6 +228,7 @@ impl SimpleDirOps for ClassDir {
         Box::new(
             ["drm", "graphics", "input", "pwm"]
                 .into_iter()
+                .chain(devfreq::subsystem())
                 .chain(thermal::subsystem())
                 .map(Cow::Borrowed),
         )
@@ -245,6 +247,7 @@ impl SimpleDirOps for ClassDir {
             }
             "input" => SimpleDir::new_maker(fs.clone(), Arc::new(InputClassDir { fs })),
             "pwm" => crate::pseudofs::dev::pwm::pwm_class_dir_maker(fs),
+            "devfreq" if devfreq::subsystem().is_some() => devfreq::class_dir(fs),
             "thermal" if thermal::subsystem().is_some() => thermal::class_dir(fs),
             _ => return Err(VfsError::NotFound),
         }))
@@ -942,6 +945,7 @@ impl SimpleDirOps for VirtualDir {
         Box::new(
             ["drm", "graphics", "input"]
                 .into_iter()
+                .chain(devfreq::subsystem())
                 .chain(thermal::subsystem())
                 .map(Cow::Borrowed),
         )
@@ -973,6 +977,7 @@ impl SimpleDirOps for VirtualDir {
                 )
             }
             "input" => SimpleDir::new_maker(fs.clone(), Arc::new(InputDevicesDir { fs })),
+            "devfreq" if devfreq::subsystem().is_some() => devfreq::virtual_dir(fs),
             "thermal" if thermal::subsystem().is_some() => thermal::virtual_dir(fs),
             _ => return Err(VfsError::NotFound),
         }))

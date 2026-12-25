@@ -57,3 +57,46 @@ impl RockchipPinCtrl {
 
 #[cfg(feature = "pwm")]
 mod cv181x_clock;
+
+#[cfg(feature = "rk3576-dmc")]
+pub use rockchip::rk3576_dmc as dmc;
+
+#[cfg(not(feature = "rk3576-dmc"))]
+pub mod dmc {
+    use alloc::vec::Vec;
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct DmcSnapshot {
+        pub cur_freq_hz: u64,
+        pub available_frequencies_hz: Vec<u64>,
+        pub min_freq_hz: u64,
+        pub max_freq_hz: u64,
+        pub vdd_ddr_uv: u32,
+        pub vdd_logic_uv: u32,
+        pub temp_mc: Option<i32>,
+        pub scaling_mode: &'static str,
+        pub governor: &'static str,
+        pub sip_version: Option<u32>,
+        pub faulted: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum DmcControlError {
+        Unavailable,
+        ReadOnly,
+        InvalidFrequency,
+        HardwareFailure,
+    }
+
+    pub fn is_present() -> bool {
+        false
+    }
+
+    pub fn snapshot() -> Option<DmcSnapshot> {
+        None
+    }
+
+    pub fn set_frequency(_hz: u64) -> Result<(), DmcControlError> {
+        Err(DmcControlError::Unavailable)
+    }
+}
