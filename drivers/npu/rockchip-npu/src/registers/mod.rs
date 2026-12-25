@@ -200,6 +200,20 @@ impl RknpuCore {
         rknpu_fuzz_status(int_status)
     }
 
+    /// Reads the raw masked interrupt status register and unconditionally
+    /// clears all interrupt bits (`INT_CLEAR_ALL`) framed by memory barriers.
+    ///
+    /// Unlike [`handle_interrupt`](Self::handle_interrupt), this preserves high
+    /// error bits (`DMA_RD_ERR`/`DMA_WR_ERR`) so pre-launch cleanup detects
+    /// stuck error interrupts instead of masking them to zero.
+    pub fn clear_interrupts_raw(&self) -> u32 {
+        let int_status = self.pc().interrupt_status.get();
+        mb();
+        self.pc().interrupt_clear.set(INT_CLEAR_ALL);
+        mb();
+        int_status
+    }
+
     /// Reads the masked interrupt status register and, if non-zero, clears all
     /// pending interrupt bits on this core.
     ///

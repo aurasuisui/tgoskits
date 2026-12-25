@@ -709,7 +709,7 @@ fn clear_pending_interrupts_on_core(
 ) -> Result<(), RknpuError> {
     let mut clear_count: u64 = 0;
     poll_until_ready_with(deadline, clock, on_wait, || {
-        if core.handle_interrupt() == 0 {
+        if core.clear_interrupts_raw() == 0 {
             return Ok(Some(()));
         }
         clear_count += 1;
@@ -1436,5 +1436,101 @@ mod tests {
             || Ok(()),
         );
         assert_eq!(result, Err(RknpuError::Timeout));
+    }
+
+    #[test]
+    fn clear_pending_interrupts_rejects_stuck_dma_error_bits() {
+        let data = RknpuData::new(crate::RknpuType::Rk3576);
+        for stuck_raw in [1u32 << 12, 1u32 << 13] {
+            let mut page0 = MockMmioPage::new();
+            page0.set_interrupt_status(stuck_raw);
+            let mut core0 = page0.core();
+            let mut args = RknpuSubmit {
+                timeout: 1,
+                task_number: 1,
+                core_mask: RKNPU_CORE0_MASK,
+                ..RknpuSubmit::default()
+            };
+            let mut tasks = [RknpuTask {
+                regcfg_amount: 4,
+                regcmd_addr: 0x1000_0000,
+                int_mask: 0x3,
+                ..Default::default()
+            }];
+            let mut now_ns = 0u64;
+            let mut waiter = MockIrqWaiter {
+                enabled: [true, false, false],
+                latched: [0; RKNPU_MAX_CORES],
+                before_launch_calls: [0; RKNPU_MAX_CORES],
+                observed_masks: Vec::new(),
+                on_wait: |_mask, _deadline, _now, _iters, latched| {
+                    // If submit erroneously launches past stuck clear, complete immediately
+                    // so the assertion below catches the bug instead of timing out later.
+                    latched[0] = 0x1;
+                },
+            };
+            let mut core_refs = [(0usize, &mut core0)];
+            let result = submit_with_waiter(
+                &data,
+                RKNPU_CORE0_MASK,
+                &mut core_refs,
+                &mut args,
+                &mut tasks,
+                &mut || {
+                    let current = now_ns;
+                    now_ns = now_ns.saturating_add(NANOS_PER_MILLISECOND);
+                    current
+                },
+                &mut waiter,
+                || Ok(()),
+            );
+            assert_eq!(
+                result,
+                Err(RknpuError::Timeout),
+                "stuck raw={stuck_raw:#x} must time out in pre-launch clear"
+            );
+            assert_eq!(
+                waiter.before_launch_calls[0], 0,
+                "stuck raw={stuck_raw:#x} must not launch a chunk"
+            );
+            assert_eq!(
+                page0.interrupt_clear(),
+                crate::registers::consts::INT_CLEAR_ALL
+            );
+        }
+    }
+
+    #[test]
+    fn clear_pending_interrupts_succeeds_after_transient_dma_error_clears() {
+        let mut page0 = MockMmioPage::new();
+        page0.set_interrupt_status(1u32 << 12);
+        let core0 = page0.core();
+        let page0_ptr = &mut *page0 as *mut MockMmioPage;
+
+        let mut now_ns = 0u64;
+        let mut clear_waits = 0u64;
+        let deadline = SubmitDeadline::from_timeout(0, 10);
+        let res = clear_pending_interrupts_on_core(
+            &core0,
+            0,
+            deadline,
+            &mut || {
+                now_ns += 1_000;
+                now_ns
+            },
+            &mut |_| {
+                clear_waits += 1;
+                // Simulate hardware clearing status after the first INT_CLEAR_ALL write.
+                unsafe {
+                    (*page0_ptr).set_interrupt_status(0);
+                }
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(clear_waits, 1);
+        assert_eq!(
+            page0.interrupt_clear(),
+            crate::registers::consts::INT_CLEAR_ALL
+        );
     }
 }

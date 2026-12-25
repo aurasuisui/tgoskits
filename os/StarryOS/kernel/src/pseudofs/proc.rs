@@ -2206,6 +2206,13 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
             ))
         }),
     );
+    #[cfg(feature = "rknpu")]
+    root.add(
+        "rknpu",
+        SimpleFile::new_regular(fs.clone(), || {
+            Ok(crate::pseudofs::dev::card1::render_rknpu_proc_status())
+        }),
+    );
     root.add(
         "uptime",
         SimpleFile::new_regular(fs.clone(), || {
