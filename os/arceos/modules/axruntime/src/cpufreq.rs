@@ -30,10 +30,39 @@ pub enum Governor {
     Performance,
 }
 
+/// Effective per-domain policy reported by the host cpufreq worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DomainPolicy {
+    Ondemand,
+    Performance,
+    Userspace(u64),
+}
+
+impl DomainPolicy {
+    /// Linux cpufreq `scaling_governor` string for this policy.
+    pub const fn governor_name(self) -> &'static str {
+        match self {
+            Self::Ondemand => "ondemand",
+            Self::Performance => "performance",
+            Self::Userspace(_) => "userspace",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Policy {
     Governor(Governor),
     Fixed(u64),
+}
+
+impl Policy {
+    const fn to_domain_policy(self) -> DomainPolicy {
+        match self {
+            Self::Governor(Governor::Ondemand) => DomainPolicy::Ondemand,
+            Self::Governor(Governor::Performance) => DomainPolicy::Performance,
+            Self::Fixed(hz) => DomainPolicy::Userspace(hz),
+        }
+    }
 }
 
 /// One coherent view of a domain, acquired by a single worker request.
@@ -80,8 +109,11 @@ enum Request {
     AllOpps(DomainId, Arc<Completion<Vec<OperatingPoint>>>),
     CurrentOpp(DomainId, Arc<Completion<OperatingPoint>>),
     Limits(DomainId, Arc<Completion<FrequencyLimits>>),
+    Policy(DomainId, Arc<Completion<DomainPolicy>>),
     SetGovernor(Governor, Arc<Completion<()>>),
+    SetDomainGovernor(DomainId, Governor, Arc<Completion<()>>),
     SetFixed(DomainId, u64, Arc<Completion<()>>),
+    SetUserspace(DomainId, u64, Arc<Completion<()>>),
 }
 
 struct DomainState {
@@ -326,12 +358,30 @@ pub fn set_governor(governor: Governor) -> Result<(), FrequencyError> {
     submit(|completion| Request::SetGovernor(governor, completion))
 }
 
+/// Returns the active governor or fixed-frequency policy for one domain.
+pub fn policy(domain: DomainId) -> Result<DomainPolicy, FrequencyError> {
+    submit(|completion| Request::Policy(domain, completion))
+}
+
+/// Selects a governor for a single domain without altering other domains.
+pub fn set_domain_governor(domain: DomainId, governor: Governor) -> Result<(), FrequencyError> {
+    submit(|completion| Request::SetDomainGovernor(domain, governor, completion))
+}
+
 /// Requests an exact currently available OPP for one domain. The call may
 /// sleep while the worker applies and confirms the driver transition. Later
 /// thermal or dependent-domain limits can force another OPP; use
 /// [`current_opp`] or [`snapshot`] to observe the delivered frequency.
 pub fn set_fixed_frequency(domain: DomainId, frequency_hz: u64) -> Result<(), FrequencyError> {
     submit(|completion| Request::SetFixed(domain, frequency_hz, completion))
+}
+
+/// Atomically updates the fixed frequency for a domain ONLY while that domain is
+/// currently in userspace (`Policy::Fixed`) mode, preventing TOCTOU races against
+/// concurrent governor switches. Returns [`FrequencyError::OppUnavailable`] if
+/// the domain is not in userspace mode or the requested OPP is unavailable.
+pub fn set_userspace_frequency(domain: DomainId, frequency_hz: u64) -> Result<(), FrequencyError> {
+    submit(|completion| Request::SetUserspace(domain, frequency_hz, completion))
 }
 
 /// Returns the number of host frequency domains known to the policy worker.
@@ -506,6 +556,29 @@ fn handle_request(
         Request::Limits(domain, done) => {
             done.finish(with_device(device, |driver| driver.limits(domain)));
         }
+        Request::Policy(domain, done) => {
+            let result = states
+                .iter()
+                .find(|state| state.info.id == domain)
+                .map(|state| state.policy.to_domain_policy())
+                .ok_or(FrequencyError::InvalidDomain);
+            done.finish(result);
+        }
+        Request::SetDomainGovernor(domain, governor, done) => {
+            let result = refresh.and_then(|()| {
+                let Some(index) = states.iter().position(|state| state.info.id == domain) else {
+                    return Err(FrequencyError::InvalidDomain);
+                };
+                states[index].policy = Policy::Governor(governor);
+                states[index].last_fixed_adjustment = None;
+                if governor == Governor::Performance {
+                    apply_policies(device, states, &[], true, &[])
+                } else {
+                    Ok(())
+                }
+            });
+            done.finish(result);
+        }
         Request::SetGovernor(governor, done) => {
             let result = refresh.and_then(|()| {
                 for state in states.iter_mut() {
@@ -526,6 +599,22 @@ fn handle_request(
                     .iter_mut()
                     .find(|state| state.info.id == domain)
                     .ok_or(FrequencyError::InvalidDomain)?;
+                with_device(device, |driver| driver.set_frequency(domain, hz))?;
+                state.policy = Policy::Fixed(hz);
+                state.last_fixed_adjustment = None;
+                Ok(())
+            });
+            done.finish(result);
+        }
+        Request::SetUserspace(domain, hz, done) => {
+            let result = refresh.and_then(|()| {
+                let state = states
+                    .iter_mut()
+                    .find(|state| state.info.id == domain)
+                    .ok_or(FrequencyError::InvalidDomain)?;
+                if !matches!(state.policy, Policy::Fixed(_)) {
+                    return Err(FrequencyError::OppUnavailable);
+                }
                 with_device(device, |driver| driver.set_frequency(domain, hz))?;
                 state.policy = Policy::Fixed(hz);
                 state.last_fixed_adjustment = None;
@@ -921,6 +1010,29 @@ mod tests {
         guest_performance_table, next_ondemand_frequency, normalized_performance, observe_window,
         parse_governor,
     };
+
+    #[test]
+    fn domain_policy_names_match_linux_sysfs() {
+        use super::{DomainPolicy, Policy};
+        assert_eq!(
+            Policy::Governor(Governor::Ondemand).to_domain_policy(),
+            DomainPolicy::Ondemand
+        );
+        assert_eq!(DomainPolicy::Ondemand.governor_name(), "ondemand");
+        assert_eq!(
+            Policy::Governor(Governor::Performance).to_domain_policy(),
+            DomainPolicy::Performance
+        );
+        assert_eq!(DomainPolicy::Performance.governor_name(), "performance");
+        assert_eq!(
+            Policy::Fixed(1_800_000_000).to_domain_policy(),
+            DomainPolicy::Userspace(1_800_000_000)
+        );
+        assert_eq!(
+            DomainPolicy::Userspace(1_800_000_000).governor_name(),
+            "userspace"
+        );
+    }
 
     #[test]
     fn boot_governor_selection() {

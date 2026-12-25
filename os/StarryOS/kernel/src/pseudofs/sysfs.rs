@@ -24,6 +24,7 @@
 //!     AF_NETLINK broadcast and is not implemented here).
 //!   - ALSA `sound/` subsystem (separate submission).
 
+mod cpufreq;
 mod thermal;
 
 use alloc::{
@@ -791,6 +792,9 @@ impl SimpleDirOps for SystemCpuDir {
             Cow::Borrowed("possible"),
             Cow::Borrowed("present"),
         ];
+        if cpufreq::is_present() {
+            names.push(Cow::Borrowed("cpufreq"));
+        }
         names.extend((0..ax_runtime::hal::cpu_num()).map(|cpu| Cow::Owned(format!("cpu{cpu}"))));
         Box::new(names.into_iter())
     }
@@ -801,6 +805,7 @@ impl SimpleDirOps for SystemCpuDir {
             "online" | "possible" | "present" => {
                 SimpleFile::new_regular(fs, || Ok(format!("{}\n", cpu_range_string()))).into()
             }
+            "cpufreq" if cpufreq::is_present() => NodeOpsMux::Dir(cpufreq::cpufreq_dir(fs)),
             _ => {
                 let cpu = name
                     .strip_prefix("cpu")
@@ -825,7 +830,12 @@ struct SystemCpuEntryDir {
 
 impl SimpleDirOps for SystemCpuEntryDir {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(["online", "regs"].into_iter().map(Cow::Borrowed))
+        let mut names: Vec<Cow<'a, str>> =
+            alloc::vec![Cow::Borrowed("online"), Cow::Borrowed("regs")];
+        if cpufreq::policy_name_for_cpu(self.cpu).is_some() {
+            names.push(Cow::Borrowed("cpufreq"));
+        }
+        Box::new(names.into_iter())
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
@@ -845,6 +855,17 @@ impl SimpleDirOps for SystemCpuEntryDir {
                     cpu: self.cpu,
                 }),
             ))),
+            "cpufreq" => {
+                let policy =
+                    cpufreq::policy_name_for_cpu(self.cpu).ok_or(VfsError::NotFound)?;
+                let target = format!("../cpufreq/{policy}");
+                Ok(
+                    SimpleFile::new(self.fs.clone(), NodeType::Symlink, move || {
+                        Ok(target.clone())
+                    })
+                    .into(),
+                )
+            }
             _ => Err(VfsError::NotFound),
         }
     }

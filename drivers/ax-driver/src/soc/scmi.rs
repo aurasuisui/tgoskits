@@ -115,14 +115,12 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 
     let (shmem_addr, shmem_size, source) =
         resolve_shmem_region(shmem_reg, node_reg, root_is_rk3588()).map_err(|_| {
-            OnProbeError::other(
-                format!(
-                    "[{}] SCMI shmem phandle {} cannot be resolved and board is not RK3588; \
-                     refusing                  legacy shmem fallback",
-                    info.node.name(),
-                    shmem_phandle
-                ),
-            )
+            OnProbeError::other(format!(
+                "[{}] SCMI shmem phandle {} cannot be resolved and board is not RK3588; refusing \
+                 legacy shmem fallback",
+                info.node.name(),
+                shmem_phandle
+            ))
         })?;
     if source == ShmemSource::Rk3588LegacyFallback {
         // Older RK3588 firmware descriptions did not expose the shared-memory node.

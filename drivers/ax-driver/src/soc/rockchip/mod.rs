@@ -15,6 +15,9 @@
 #[cfg(feature = "rk3588-cpufreq")]
 pub(crate) mod cpufreq;
 
+#[cfg(feature = "rk3576-cpufreq")]
+pub(crate) mod rk3576_cpufreq;
+
 #[cfg(feature = "rockchip-soc")]
 mod cru;
 
