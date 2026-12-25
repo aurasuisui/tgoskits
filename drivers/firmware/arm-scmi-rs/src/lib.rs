@@ -37,7 +37,10 @@ extern crate log;
 
 pub use crate::{
     err::ScmiError,
-    protocol::{Base, Clock, Xfer},
+    protocol::{
+        Base, Clock, Xfer,
+        clock::{ClockAttributes, DescribedRatesPage, RateInfo},
+    },
     shmem::Shmem,
 };
 
@@ -178,5 +181,70 @@ impl<T: Transport> ScmiData<T> {
 
     pub fn fetch_response(&mut self, xfer: &mut Xfer) -> Result<(), crate::err::ScmiError> {
         self.transport.fetch_response(&mut self.shmem, xfer)
+    }
+}
+
+#[cfg(test)]
+mod test_spin_ops {
+    use core::{
+        panic::Location,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use ax_sync::interface::{AcquireResult, ContextState, LockMetadata};
+
+    #[unsafe(export_name = "__SpinOps_acquire")]
+    extern "Rust" fn spin_acquire(
+        locked: &AtomicBool,
+        _metadata: &LockMetadata,
+        _addr: usize,
+        _context: u8,
+        _subclass: u32,
+        _caller: &'static Location<'static>,
+    ) -> ContextState {
+        while locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        ContextState::new(0, 0)
+    }
+
+    #[unsafe(export_name = "__SpinOps_try_acquire")]
+    extern "Rust" fn spin_try_acquire(
+        locked: &AtomicBool,
+        _metadata: &LockMetadata,
+        _addr: usize,
+        _context: u8,
+        _subclass: u32,
+        _caller: &'static Location<'static>,
+    ) -> AcquireResult {
+        AcquireResult::new(
+            locked
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok(),
+            ContextState::new(0, 0),
+        )
+    }
+
+    #[unsafe(export_name = "__SpinOps_release")]
+    extern "Rust" fn spin_release(
+        locked: &AtomicBool,
+        _addr: usize,
+        _context: u8,
+        _state: ContextState,
+    ) {
+        locked.store(false, Ordering::Release);
+    }
+
+    #[unsafe(export_name = "__SpinOps_force_release")]
+    extern "Rust" fn spin_force_release(locked: &AtomicBool, _addr: usize, _context: u8) {
+        locked.store(false, Ordering::Release);
+    }
+
+    #[unsafe(export_name = "__SpinOps_is_locked")]
+    extern "Rust" fn spin_is_locked(locked: &AtomicBool) -> bool {
+        locked.load(Ordering::Relaxed)
     }
 }

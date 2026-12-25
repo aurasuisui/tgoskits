@@ -155,6 +155,18 @@ rk3588-cpufreq = [
 ]
 # Test-only additive thermal constraints; real TSADC faults and limits still win.
 rk3588-cpufreq-thermal-test = ["rk3588-cpufreq"]
+# Shared ARM SCMI SMC clock transport (RK3576 / RK3588).
+rockchip-scmi = ["rockchip-soc", "dep:arm-scmi-rs", "dep:rdif-clk"]
+# RK3576 (ROCK 4D) dual-cluster A53/A72 CPUFreq driver and shared RDIF registration.
+rk3576-cpufreq = [
+    "rockchip-scmi",
+    "dep:rdif-cpufreq",
+]
+# RK3576 (ROCK 4D) DMC DDR frequency discovery & gated scaling driver.
+rk3576-dmc = [
+    "rockchip-scmi",
+    "dep:smccc",
+]
 rockchip-pm = ["rockchip-soc", "dep:rdif-power", "dep:rockchip-pm"]
 list-pci-devices = ["pci"]
 pci-list-devices = ["list-pci-devices"]
