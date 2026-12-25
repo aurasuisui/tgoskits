@@ -8,7 +8,7 @@
 //! * `done_queue`：已完成（`Done`/`Error`）待 `DQBUF` 的缓冲
 //! * `VbPoolLease`：驱动从 `VbPool` 获取的安全读写租约，`Drop` 自动 `abort`
 
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::any::Any;
 
 use ax_sync::Mutex;
@@ -19,7 +19,7 @@ use super::{
     allocator::VbMemOps,
     buf::{ActiveFrame, BufferState, Timestamp, VbBuffer},
 };
-use crate::V4l2Error;
+use crate::{V4l2Error, interface::buffer::Memory};
 
 /// 由内部锁保护的池状态。
 pub(crate) struct VbPoolInner {
@@ -27,6 +27,8 @@ pub(crate) struct VbPoolInner {
     ready_queue: VecDeque<u32>,
     done_queue: VecDeque<u32>,
 
+    memory: Memory,
+    plane_size: u32,
     sequence: u32,
     generation: u64,
     streaming: bool,
@@ -52,6 +54,8 @@ impl<M: VbMemOps> VbPool<M> {
                 buffers: Vec::new(),
                 ready_queue: VecDeque::new(),
                 done_queue: VecDeque::new(),
+                memory: Memory::MMAP,
+                plane_size: 0,
                 sequence: 0,
                 generation: 0,
                 streaming: false,
@@ -75,6 +79,9 @@ impl<M: VbMemOps> VbPool<M> {
             return None;
         }
         let inner = self.state.lock();
+        if inner.memory != Memory::MMAP {
+            return None;
+        }
         for vb in inner.buffers.iter() {
             let plane = vb.planes.first()?;
             let base = plane.offset as u64;
@@ -169,6 +176,14 @@ impl<M: VbMemOps> VbPool<M> {
         if vb.state != BufferState::Active {
             return;
         }
+        if !error
+            && bytesused > 0
+            && let Some(plane) = vb.planes.first()
+        {
+            // Clean CPU writes to DRAM before exposing the completed frame via
+            // `done_queue` / `DQBUF` so non-coherent RGA2/NPU DMA sees fresh pixels.
+            self.allocator.prepare_for_device(plane, bytesused as usize);
+        }
         vb.bytesused = if error { 0 } else { bytesused };
         vb.timestamp = Timestamp::Monotonic((self.monotonic_nanos)());
         vb.state = if error { BufferState::Error } else { state };
@@ -178,10 +193,31 @@ impl<M: VbMemOps> VbPool<M> {
         drop(inner);
         unsafe { self.poll_set.wake(IoEvents::IN | IoEvents::ERR) };
     }
+
+    fn release_buffers(&self, memory: Memory, buffers: impl IntoIterator<Item = VbBuffer>) {
+        for vb in buffers {
+            match memory {
+                Memory::DMABUF => {
+                    for plane in &vb.planes {
+                        self.allocator.detach_dmabuf(plane);
+                    }
+                }
+                _ => self.allocator.release(&vb.planes),
+            }
+        }
+    }
 }
 
-/// Ioctl 委托——`reqbufs/qbuf/dqbuf/streamon/streamoff` 直接调用的池操作。
+/// Ioctl 委托——`reqbufs/qbuf/dqbuf/expbuf/streamon/streamoff` 直接调用的池操作。
 impl<M: VbMemOps> VbPool<M> {
+    pub fn supports_dmabuf(&self) -> bool {
+        self.allocator.supports_dmabuf()
+    }
+
+    pub fn memory(&self) -> Memory {
+        self.state.lock().memory
+    }
+
     pub fn reqbufs(&self, count: u32, plane_sizes: &[u32]) -> Result<(), V4l2Error> {
         let mut inner = self.state.lock();
         if inner.streaming {
@@ -193,13 +229,15 @@ impl<M: VbMemOps> VbPool<M> {
             return Err(V4l2Error::Busy);
         }
         if count == 0 {
+            let old_mem = inner.memory;
             inner.generation = inner.generation.wrapping_add(1);
-            for vb in inner.buffers.drain(..) {
-                self.allocator.release(&vb.planes);
-            }
+            let old: Vec<VbBuffer> = core::mem::take(&mut inner.buffers);
             inner.ready_queue.clear();
             inner.done_queue.clear();
             inner.sequence = 0;
+            inner.memory = Memory::MMAP;
+            inner.plane_size = 0;
+            self.release_buffers(old_mem, old);
             return Ok(());
         }
         if plane_sizes.len() != 1 {
@@ -215,6 +253,8 @@ impl<M: VbMemOps> VbPool<M> {
                     bytesused: 0,
                     sequence: 0,
                     timestamp: Timestamp::Unset,
+                    dmabuf_fd: None,
+                    dmabuf_length: 0,
                 }),
                 Err(e) => {
                     // 回收已分配的缓冲
@@ -225,14 +265,54 @@ impl<M: VbMemOps> VbPool<M> {
                 }
             }
         }
-        for vb in inner.buffers.drain(..) {
-            self.allocator.release(&vb.planes);
-        }
+        let old_mem = inner.memory;
+        let old: Vec<VbBuffer> = core::mem::take(&mut inner.buffers);
+        self.release_buffers(old_mem, old);
         inner.ready_queue.clear();
         inner.done_queue.clear();
         inner.sequence = 0;
+        inner.memory = Memory::MMAP;
+        inner.plane_size = plane_sizes[0];
         inner.generation = inner.generation.wrapping_add(1);
         inner.buffers = tmp;
+        Ok(())
+    }
+
+    pub fn reqbufs_dmabuf(&self, count: u32, plane_sizes: &[u32]) -> Result<(), V4l2Error> {
+        if !self.allocator.supports_dmabuf() {
+            return Err(V4l2Error::InvalidArgument);
+        }
+        if count == 0 {
+            return self.reqbufs(0, plane_sizes);
+        }
+        if plane_sizes.len() != 1 || plane_sizes[0] == 0 {
+            return Err(V4l2Error::InvalidArgument);
+        }
+        let mut inner = self.state.lock();
+        if inner.streaming {
+            return Err(V4l2Error::Busy);
+        }
+        let old_mem = inner.memory;
+        let old: Vec<VbBuffer> = core::mem::take(&mut inner.buffers);
+        self.release_buffers(old_mem, old);
+        let num_buffers = count.clamp(self.min_buffers, self.max_buffers);
+        inner.buffers = (0..num_buffers)
+            .map(|_| VbBuffer {
+                state: BufferState::Free,
+                planes: Vec::new(),
+                bytesused: 0,
+                sequence: 0,
+                timestamp: Timestamp::Unset,
+                dmabuf_fd: None,
+                dmabuf_length: plane_sizes[0],
+            })
+            .collect();
+        inner.ready_queue.clear();
+        inner.done_queue.clear();
+        inner.sequence = 0;
+        inner.memory = Memory::DMABUF;
+        inner.plane_size = plane_sizes[0];
+        inner.generation = inner.generation.wrapping_add(1);
         Ok(())
     }
 
@@ -240,6 +320,9 @@ impl<M: VbMemOps> VbPool<M> {
         let mut inner = self.state.lock();
         if inner.error {
             return Err(V4l2Error::Io);
+        }
+        if inner.memory != Memory::MMAP {
+            return Err(V4l2Error::InvalidArgument);
         }
         let vb = inner
             .buffers
@@ -253,14 +336,101 @@ impl<M: VbMemOps> VbPool<M> {
         Ok(())
     }
 
+    pub fn qbuf_dmabuf(&self, index: u32, fd: i32) -> Result<u32, V4l2Error> {
+        if !self.allocator.supports_dmabuf() {
+            return Err(V4l2Error::InvalidArgument);
+        }
+        let (min_size, generation) = {
+            let inner = self.state.lock();
+            if inner.error {
+                return Err(V4l2Error::Io);
+            }
+            if inner.memory != Memory::DMABUF {
+                return Err(V4l2Error::InvalidArgument);
+            }
+            let vb = inner
+                .buffers
+                .get(index as usize)
+                .ok_or(V4l2Error::InvalidArgument)?;
+            if vb.state != BufferState::Free {
+                return Err(V4l2Error::InvalidArgument);
+            }
+            (inner.plane_size, inner.generation)
+        };
+
+        let plane = self.allocator.attach_dmabuf(fd, min_size)?;
+        let length = plane.length;
+
+        let mut inner = self.state.lock();
+        if inner.error || inner.generation != generation || inner.memory != Memory::DMABUF {
+            let is_err = inner.error;
+            drop(inner);
+            self.allocator.detach_dmabuf(&plane);
+            return Err(if is_err {
+                V4l2Error::Io
+            } else {
+                V4l2Error::InvalidArgument
+            });
+        }
+        let Some(vb) = inner.buffers.get_mut(index as usize) else {
+            drop(inner);
+            self.allocator.detach_dmabuf(&plane);
+            return Err(V4l2Error::InvalidArgument);
+        };
+        if vb.state != BufferState::Free {
+            drop(inner);
+            self.allocator.detach_dmabuf(&plane);
+            return Err(V4l2Error::InvalidArgument);
+        }
+        for stale in vb.planes.drain(..) {
+            self.allocator.detach_dmabuf(&stale);
+        }
+        vb.planes = vec![plane];
+        vb.dmabuf_fd = Some(fd);
+        vb.dmabuf_length = length;
+        vb.state = BufferState::Ready;
+        inner.ready_queue.push_back(index);
+        Ok(length)
+    }
+
+    pub fn expbuf(&self, index: u32, plane_idx: u32, flags: u32) -> Result<i32, V4l2Error> {
+        if !self.allocator.supports_dmabuf() {
+            return Err(V4l2Error::NotSupported);
+        }
+        if plane_idx != 0 {
+            return Err(V4l2Error::InvalidArgument);
+        }
+        let plane = {
+            let inner = self.state.lock();
+            if inner.memory != Memory::MMAP {
+                return Err(V4l2Error::InvalidArgument);
+            }
+            let vb = inner
+                .buffers
+                .get(index as usize)
+                .ok_or(V4l2Error::InvalidArgument)?;
+            vb.planes
+                .get(plane_idx as usize)
+                .copied()
+                .ok_or(V4l2Error::InvalidArgument)?
+        };
+        self.allocator.export_dmabuf_fd(&plane, flags)
+    }
+
     pub fn dqbuf(&self) -> Result<u32, V4l2Error> {
         let mut inner = self.state.lock();
         let idx = inner.done_queue.pop_front().ok_or(V4l2Error::Busy)?;
+        let memory = inner.memory;
         let vb = &mut inner.buffers[idx as usize];
         if vb.state != BufferState::Done && vb.state != BufferState::Error {
             return Err(V4l2Error::InvalidArgument);
         }
         vb.state = BufferState::Free;
+        if memory == Memory::DMABUF {
+            for plane in vb.planes.drain(..) {
+                self.allocator.detach_dmabuf(&plane);
+            }
+        }
         if let Some(pos) = inner.ready_queue.iter().position(|&i| i == idx) {
             inner.ready_queue.remove(pos);
         }
@@ -296,10 +466,19 @@ impl<M: VbMemOps> VbPool<M> {
 
     pub fn streamoff(&self) {
         let mut inner = self.state.lock();
+        let memory = inner.memory;
+        let plane_size = inner.plane_size;
         inner.generation = inner.generation.wrapping_add(1);
         for vb in &mut inner.buffers {
             if vb.state != BufferState::Free {
                 vb.state = BufferState::Free;
+            }
+            if memory == Memory::DMABUF {
+                for plane in vb.planes.drain(..) {
+                    self.allocator.detach_dmabuf(&plane);
+                }
+                vb.dmabuf_fd = None;
+                vb.dmabuf_length = plane_size;
             }
         }
         inner.streaming = false;

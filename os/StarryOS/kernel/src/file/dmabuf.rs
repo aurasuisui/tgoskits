@@ -114,7 +114,7 @@ mod vdpu_frame;
 #[cfg(feature = "vdpu383")]
 pub(crate) use vdpu_frame::VdpuFrame;
 
-fn dma32_device() -> dma_api::DeviceDma {
+pub(crate) fn dma32_device() -> dma_api::DeviceDma {
     axklib::dma::device(dma_api::DmaDeviceInfo::new(
         dma_api::DmaDomainId::Direct,
         dma_api::DmaCoherency::NonCoherent,
@@ -424,6 +424,13 @@ pub fn file_as_contiguous_dmabuf(file: Arc<dyn FileLike>) -> Option<Arc<dyn Cont
         .downcast_arc::<crate::pseudofs::dev::card1::ExportedGemBuffer>()
     {
         return Some(gem);
+    }
+    #[cfg(feature = "uvc")]
+    if let Ok(v4l2) = file
+        .clone()
+        .downcast_arc::<crate::pseudofs::dev::video::V4l2DmaBufFile>()
+    {
+        return Some(v4l2);
     }
     None
 }
