@@ -222,14 +222,15 @@ pub(crate) fn rknpu_irq_stats() -> RknpuIrqStats {
     }
 }
 
-/// Formats lock-free RKNPU IRQ, WaitQueue, and telemetry status for `/proc/rknpu`.
+/// Formats lock-free RKNPU IRQ, WaitQueue, telemetry, and cached OPP status for `/proc/rknpu`.
 pub(crate) fn format_rknpu_proc_status(
     available: bool,
     irq_stats: RknpuIrqStats,
     telemetry: Option<rknpu::TelemetrySnapshot>,
+    opp: Option<rknpu::OppSnapshot>,
 ) -> alloc::string::String {
     let snap = telemetry.unwrap_or_default();
-    alloc::format!(
+    let mut out = alloc::format!(
         "available: {}\nquarantined: {}\nsched_waker_registered: {}\ncore0_irq_enabled: {}\ncore0_irq_count: {}\ncore1_irq_enabled: {}\ncore1_irq_count: {}\ncore2_irq_enabled: {}\ncore2_irq_count: {}\nsubmit_total: {}\nsubmit_ok: {}\nwait_contentions: {}\nwait_ns_total: {}\ntimeout_recoveries: {}\n",
         available,
         snap.quarantined,
@@ -245,7 +246,20 @@ pub(crate) fn format_rknpu_proc_status(
         snap.wait_contentions,
         snap.wait_ns_total,
         snap.timeout_recoveries,
-    )
+    );
+    if let Some(opp) = opp {
+        let suspended = (opp.flags & rknpu::OPP_FLAG_SUSPENDED) != 0;
+        let _ = core::fmt::write(
+            &mut out,
+            format_args!(
+                "opp_available: true\nopp_hz: {}\nopp_uv: {}\nopp_sram_rm: {}\nopp_max_hz: {}\nopp_seq: {}\nopp_flags: {:#x}\npower_suspended: {}\n",
+                opp.hz, opp.uv, opp.read_margin, opp.max_hz, opp.seq, opp.flags, suspended
+            ),
+        );
+    } else {
+        out.push_str("opp_available: false\n");
+    }
+    out
 }
 
 /// Renders the live `/proc/rknpu` diagnostic view without acquiring any lock.
@@ -254,6 +268,7 @@ pub(crate) fn render_rknpu_proc_status() -> alloc::string::String {
         rknpu::is_available(),
         rknpu_irq_stats(),
         rknpu::telemetry_snapshot(),
+        rknpu::cached_opp_snapshot(),
     )
 }
 
@@ -622,6 +637,31 @@ type NpuStats = [u64; 29];
 const READ_NPU_DEVICE_STATS: u32 = 0x8090_4e72;
 type NpuDeviceStats = [u64; 18];
 
+// Private read-only atomic OPP snapshot ioctl: _IOR('N', 0x73, __u64[6]).
+// Serialized only against `POWER_CONTROL` (outside `Card1File::operation`,
+// `MONITORS`, and deferred GEM cleanup); unprivileged read-only matching
+// `GetFreq`/`GetVolt` so callers can query `(hz, uv, read_margin)` atomically
+// without tearing across concurrent governor transitions.
+const READ_NPU_OPP: u32 = 0x8030_4e73;
+type NpuOppState = [u64; 6];
+
+fn encode_opp_state(s: rknpu::OppSnapshot) -> NpuOppState {
+    [
+        u64::from(s.hz),
+        u64::from(s.uv),
+        u64::from(s.read_margin),
+        u64::from(s.max_hz),
+        s.seq,
+        u64::from(s.flags),
+    ]
+}
+
+fn fetch_live_opp_snapshot() -> Result<rknpu::OppSnapshot, rknpu::Error> {
+    #[cfg(target_arch = "aarch64")]
+    let _guard = POWER_CONTROL.lock();
+    rknpu::opp_snapshot()
+}
+
 fn encode_device_stats(s: rknpu::TelemetrySnapshot) -> NpuDeviceStats {
     [
         s.submit_total,
@@ -645,11 +685,13 @@ fn encode_device_stats(s: rknpu::TelemetrySnapshot) -> NpuDeviceStats {
     ]
 }
 
-fn dispatch_card1_ioctl<F, G, H, LLock, GGuard, L>(
+#[allow(clippy::too_many_arguments)]
+fn dispatch_card1_ioctl<F, G, O, H, LLock, GGuard, L>(
     cmd: u32,
     arg: usize,
     has_cap_rawio: F,
     fetch_snapshot: G,
+    fetch_opp: O,
     copy_out: H,
     acquire_operation_lock: LLock,
     legacy_locked: L,
@@ -657,6 +699,7 @@ fn dispatch_card1_ioctl<F, G, H, LLock, GGuard, L>(
 where
     F: FnOnce() -> bool,
     G: FnOnce() -> Option<rknpu::TelemetrySnapshot>,
+    O: FnOnce() -> Result<rknpu::OppSnapshot, rknpu::Error>,
     H: FnOnce(&[u8]) -> Result<(), VfsError>,
     LLock: FnOnce() -> GGuard,
     L: FnOnce() -> StarryResult<usize>,
@@ -670,6 +713,12 @@ where
         }
         let snapshot = fetch_snapshot().ok_or(VfsError::NotFound)?;
         let encoded = encode_device_stats(snapshot);
+        copy_out(bytemuck::bytes_of(&encoded))?;
+        return Ok(0);
+    }
+    if cmd == READ_NPU_OPP {
+        let opp = fetch_opp().map_err(map_rknpu_err)?;
+        let encoded = encode_opp_state(opp);
         copy_out(bytemuck::bytes_of(&encoded))?;
         return Ok(0);
     }
@@ -1328,6 +1377,7 @@ impl FileLike for Card1File {
             arg,
             || current.as_thread().cred().has_cap_sys_rawio(),
             rknpu::telemetry_snapshot,
+            fetch_live_opp_snapshot,
             |bytes| copy_to_user(current, arg, bytes),
             || self.operation.lock(),
             || self.ioctl_locked(current, cmd, arg),
@@ -2300,6 +2350,7 @@ mod tests {
             0,
             || panic!("cap check must not run for arg == 0"),
             || panic!("snapshot must not run for arg == 0"),
+            || panic!("opp fetch must not run for arg == 0"),
             |_| panic!("copy_out must not run for arg == 0"),
             || panic!("operation lock must not run for arg == 0"),
             || panic!("legacy path must not run for arg == 0"),
@@ -2313,6 +2364,7 @@ mod tests {
             0x1000,
             || false,
             || panic!("snapshot must not run without CAP_SYS_RAWIO"),
+            || panic!("opp fetch must not run for READ_NPU_DEVICE_STATS"),
             |_| panic!("copy_out must not run without CAP_SYS_RAWIO"),
             || panic!("operation lock must not run for READ_NPU_DEVICE_STATS"),
             || panic!("legacy path must not run for READ_NPU_DEVICE_STATS"),
@@ -2328,6 +2380,7 @@ mod tests {
             0x1000,
             || true,
             || None,
+            || panic!("opp fetch must not run for READ_NPU_DEVICE_STATS"),
             |_| panic!("copy_out must not run when device is missing"),
             || panic!("operation lock must not run for READ_NPU_DEVICE_STATS"),
             || panic!("legacy path must not run for READ_NPU_DEVICE_STATS"),
@@ -2358,6 +2411,7 @@ mod tests {
             0x1000,
             || true,
             || Some(q_snap),
+            || panic!("opp fetch must not run for READ_NPU_DEVICE_STATS"),
             |bytes| {
                 copied.extend_from_slice(bytes);
                 Ok(())
@@ -2378,6 +2432,7 @@ mod tests {
             0x1000,
             || true,
             || Some(q_snap),
+            || panic!("opp fetch must not run for READ_NPU_DEVICE_STATS"),
             |_| Err(VfsError::BadAddress),
             || panic!("operation lock must not run for READ_NPU_DEVICE_STATS"),
             || panic!("legacy path must not run for READ_NPU_DEVICE_STATS"),
@@ -2397,6 +2452,7 @@ mod tests {
                 0x1000,
                 || true,
                 || Some(q_snap),
+                || panic!("opp fetch must not run for READ_NPU_DEVICE_STATS"),
                 |_| Ok(()),
                 || op_worker.lock().unwrap(),
                 || panic!("legacy path must not run for READ_NPU_DEVICE_STATS"),
@@ -2411,12 +2467,13 @@ mod tests {
         worker.join().unwrap();
 
         // 7. Legacy READ_NPU_STATS and wrong-sized same-nr ioctls fall through to locked legacy path.
-        for other_cmd in [READ_NPU_STATS, 0x8088_4e72, 0x8098_4e72] {
+        for other_cmd in [READ_NPU_STATS, 0x8088_4e72, 0x8098_4e72, 0x8028_4e73] {
             let res_legacy = dispatch_card1_ioctl(
                 other_cmd,
                 0x1000,
                 || panic!("new branch cap check must not run for {other_cmd:#x}"),
                 || panic!("new branch snapshot must not run for {other_cmd:#x}"),
+                || panic!("new branch opp fetch must not run for {other_cmd:#x}"),
                 |_| panic!("new branch copy_out must not run for {other_cmd:#x}"),
                 || op.lock().unwrap(),
                 || {
@@ -2595,7 +2652,19 @@ mod tests {
             quarantined: false,
             ..Default::default()
         };
-        let rendered = format_rknpu_proc_status(true, stats, Some(snap));
+        let rendered = format_rknpu_proc_status(
+            true,
+            stats,
+            Some(snap),
+            Some(rknpu::OppSnapshot {
+                hz: 950_000_000,
+                uv: 875_000,
+                read_margin: 1,
+                max_hz: 950_000_000,
+                seq: 7,
+                flags: rknpu::OPP_FLAG_GOVERNOR_ACTIVE,
+            }),
+        );
         assert!(rendered.contains("available: true\n"));
         assert!(rendered.contains("quarantined: false\n"));
         assert!(rendered.contains("sched_waker_registered: true\n"));
@@ -2610,6 +2679,96 @@ mod tests {
         assert!(rendered.contains("wait_contentions: 42\n"));
         assert!(rendered.contains("wait_ns_total: 12345\n"));
         assert!(rendered.contains("timeout_recoveries: 0\n"));
+        assert!(rendered.contains("opp_available: true\n"));
+        assert!(rendered.contains("opp_hz: 950000000\n"));
+        assert!(rendered.contains("opp_uv: 875000\n"));
+        assert!(rendered.contains("opp_sram_rm: 1\n"));
+        assert!(rendered.contains("opp_max_hz: 950000000\n"));
+        assert!(rendered.contains("opp_seq: 7\n"));
+        assert!(rendered.contains("opp_flags: 0x8\n"));
+        assert!(rendered.contains("power_suspended: false\n"));
+
+        let no_opp = format_rknpu_proc_status(true, stats, Some(snap), None);
+        assert!(no_opp.contains("opp_available: false\n"));
+    }
+
+    #[test]
+    fn read_npu_opp_ioctl_encoding_and_dispatch() {
+        extern crate std;
+        use std::{
+            sync::{Arc as StdArc, Mutex as StdMutex, mpsc},
+            thread,
+            time::Duration,
+        };
+
+        let expected_ior = (2u32 << 30)
+            | ((mem::size_of::<NpuOppState>() as u32) << 16)
+            | ((b'N' as u32) << 8)
+            | 0x73;
+        assert_eq!(mem::size_of::<NpuOppState>(), 48);
+        assert_eq!(READ_NPU_OPP, 0x8030_4e73);
+        assert_eq!(READ_NPU_OPP, expected_ior);
+        assert_ne!(READ_NPU_OPP, READ_NPU_STATS);
+        assert_ne!(READ_NPU_OPP, READ_NPU_DEVICE_STATS);
+
+        let sample = rknpu::OppSnapshot {
+            hz: 950_000_000,
+            uv: 875_000,
+            read_margin: 1,
+            max_hz: 950_000_000,
+            seq: 42,
+            flags: rknpu::OPP_FLAG_LIVE_HW | rknpu::OPP_FLAG_GOVERNOR_ACTIVE,
+        };
+        assert_eq!(
+            encode_opp_state(sample),
+            [950_000_000, 875_000, 1, 950_000_000, 42, 0x9]
+        );
+
+        // Unprivileged read-only (does not call cap check) and bypasses operation lock.
+        let op = StdArc::new(StdMutex::new(()));
+        let held = op.lock().unwrap();
+        let op_worker = op.clone();
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut copied = Vec::new();
+            let res = dispatch_card1_ioctl(
+                READ_NPU_OPP,
+                0x1000,
+                || panic!("READ_NPU_OPP is unprivileged and must not check CAP_SYS_RAWIO"),
+                || panic!("READ_NPU_OPP must not query telemetry snapshot"),
+                || Ok(sample),
+                |bytes| {
+                    copied.extend_from_slice(bytes);
+                    Ok(())
+                },
+                || op_worker.lock().unwrap(),
+                || panic!("READ_NPU_OPP must not enter legacy locked path"),
+            );
+            let _ = tx.send((res, copied));
+        });
+        let (res, copied) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("READ_NPU_OPP blocked on held operation lock");
+        assert!(matches!(res, Ok(0)));
+        assert_eq!(copied.as_slice(), bytemuck::bytes_of(&encode_opp_state(sample)));
+        drop(held);
+        worker.join().unwrap();
+
+        // Fixed-clock board without power endpoint returns OperationNotSupported.
+        let res_nosup = dispatch_card1_ioctl(
+            READ_NPU_OPP,
+            0x1000,
+            || panic!("no cap check"),
+            || panic!("no telemetry"),
+            || Err(rknpu::Error::NotSupported),
+            |_| panic!("no copy on error"),
+            || panic!("no op lock"),
+            || panic!("no legacy"),
+        );
+        assert!(matches!(
+            res_nosup,
+            Err(StarryError::Vfs(VfsError::OperationNotSupported))
+        ));
     }
 
     #[test]

@@ -203,6 +203,28 @@ pub enum Error {
     NotSupported,
 }
 
+/// Bitmask flags reported in [`OppSnapshot::flags`].
+/// Hardware registers were read directly to construct this snapshot.
+pub const OPP_FLAG_LIVE_HW: u32 = 1 << 0;
+/// Power transitions are paused after a regulator/clock fault until a validated restart.
+pub const OPP_FLAG_SUSPENDED: u32 = 1 << 1;
+/// The NPU device is fault-quarantined; hardware rail access is disabled.
+pub const OPP_FLAG_QUARANTINED: u32 = 1 << 2;
+/// The background OPP governor worker is currently registered and active.
+pub const OPP_FLAG_GOVERNOR_ACTIVE: u32 = 1 << 3;
+
+/// Atomic operating-point snapshot combining frequency, voltage, SRAM read
+/// margin, ceiling, transition generation, and state flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OppSnapshot {
+    pub hz: u32,
+    pub uv: u32,
+    pub read_margin: u32,
+    pub max_hz: u32,
+    pub seq: u64,
+    pub flags: u32,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TelemetrySnapshot {
     pub submit_total: u64,
@@ -724,6 +746,13 @@ impl RknpuRuntime {
     fn telemetry_snapshot(&self) -> TelemetrySnapshot {
         self.telemetry
             .snapshot(self.device_state() == DeviceState::Quarantined)
+    }
+
+    #[cfg(any(target_arch = "aarch64", test))]
+    fn cached_opp_snapshot(&self) -> Option<OppSnapshot> {
+        self.meter
+            .as_ref()
+            .and_then(|meter| meter.cached_opp_snapshot())
     }
 
     fn normalize_requested_mask(&self, requested_mask: u32) -> Result<u32, Error> {
@@ -1542,6 +1571,41 @@ pub fn telemetry_snapshot() -> Option<TelemetrySnapshot> {
     get_runtime()
         .ok()
         .map(|runtime| runtime.telemetry_snapshot())
+}
+
+/// Returns a lock-free cached operating-point snapshot without touching I2C or
+/// SCMI hardware. Intended for `/proc/rknpu` and non-blocking diagnostics.
+pub fn cached_opp_snapshot() -> Option<OppSnapshot> {
+    #[cfg(any(target_arch = "aarch64", test))]
+    {
+        get_runtime()
+            .ok()
+            .and_then(|runtime| runtime.cached_opp_snapshot())
+    }
+    #[cfg(not(any(target_arch = "aarch64", test)))]
+    {
+        None
+    }
+}
+
+/// Reads the live `(hz, uv, read_margin)` operating point in one serialized
+/// hardware readback. Callers must serialize against power-control transitions
+/// (e.g., `POWER_CONTROL`) to prevent tearing against concurrent governor polls.
+pub fn opp_snapshot() -> Result<OppSnapshot, Error> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _runtime = get_runtime()?;
+        rdrive::get_one::<rock4d::Power>()
+            .ok_or(Error::NotSupported)?
+            .lock()
+            .map_err(|_| Error::NotFound)?
+            .snapshot()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _runtime = get_runtime()?;
+        Err(Error::NotSupported)
+    }
 }
 
 pub fn obj_addr_and_size(handle: u32) -> Result<(usize, usize), Error> {

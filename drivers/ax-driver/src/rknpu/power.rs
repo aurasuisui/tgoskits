@@ -4,7 +4,10 @@ use alloc::sync::{Arc, Weak};
 
 use ax_sync::RawSpinLock;
 
-use super::Error;
+use super::{
+    Error, OPP_FLAG_GOVERNOR_ACTIVE, OPP_FLAG_LIVE_HW, OPP_FLAG_QUARANTINED, OPP_FLAG_SUSPENDED,
+    OppSnapshot,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Point {
@@ -272,9 +275,60 @@ struct Activity {
     suspended: bool,
     suspension_epoch: u64,
     quarantined: bool,
+    worker: Weak<()>,
+    cached_opp: Option<OppSnapshot>,
+    opp_seq: u64,
 }
 
 impl Activity {
+    fn opp_flags(&self, live_hw: bool) -> u32 {
+        let mut flags = 0u32;
+        if live_hw {
+            flags |= OPP_FLAG_LIVE_HW;
+        }
+        if self.suspended {
+            flags |= OPP_FLAG_SUSPENDED;
+        }
+        if self.quarantined {
+            flags |= OPP_FLAG_QUARANTINED;
+        }
+        if self.worker.strong_count() > 0 {
+            flags |= OPP_FLAG_GOVERNOR_ACTIVE;
+        }
+        flags
+    }
+
+    fn record_opp(&mut self, state: State, max_hz: u32) -> OppSnapshot {
+        self.opp_seq = self.opp_seq.wrapping_add(1);
+        let snap = OppSnapshot {
+            hz: state.hz,
+            uv: state.uv,
+            read_margin: state.read_margin,
+            max_hz,
+            seq: self.opp_seq,
+            flags: self.opp_flags(false),
+        };
+        self.cached_opp = Some(snap);
+        snap
+    }
+
+    fn bump_opp_metadata(&mut self) {
+        self.opp_seq = self.opp_seq.wrapping_add(1);
+        let seq = self.opp_seq;
+        let flags = self.opp_flags(false);
+        if let Some(cached) = &mut self.cached_opp {
+            cached.seq = seq;
+            cached.flags = flags;
+        }
+    }
+
+    fn cached_opp_snapshot(&self) -> Option<OppSnapshot> {
+        let mut snap = self.cached_opp?;
+        snap.seq = self.opp_seq;
+        snap.flags = self.opp_flags(false);
+        Some(snap)
+    }
+
     fn admission_epoch(&self) -> Result<u64, Error> {
         if self.quarantined {
             Err(Error::Quarantined)
@@ -359,8 +413,17 @@ impl Meter {
         })
     }
 
+    pub(super) fn cached_opp_snapshot(&self) -> Option<OppSnapshot> {
+        self.activity.lock().cached_opp_snapshot()
+    }
+
     pub(super) fn quarantine(&self) {
-        self.activity.lock().quarantined = true;
+        let mut activity = self.activity.lock();
+        if !activity.quarantined {
+            activity.quarantined = true;
+            activity.worker = Weak::new();
+            activity.bump_opp_metadata();
+        }
     }
 }
 
@@ -386,10 +449,12 @@ impl<H: Hardware> Governor<H> {
     }
 
     pub(super) fn with_max_hz(hw: H, clock: fn() -> u64, max_hz: u32) -> Self {
+        let mut activity = Activity::default();
+        activity.record_opp(ACTIVE.state(), max_hz);
         Self {
             hw,
             meter: Arc::new(Meter {
-                activity: RawSpinLock::new(Activity::default()),
+                activity: RawSpinLock::new(activity),
                 on_state_change: RawSpinLock::new(None),
                 clock,
             }),
@@ -402,12 +467,53 @@ impl<H: Hardware> Governor<H> {
         }
     }
 
-    pub(super) fn read(&mut self) -> Result<Point, Error> {
+    pub(super) fn read_state(&mut self) -> Result<State, Error> {
         let state = self.hw.read()?;
         if !is_valid_state(state, self.max_hz) {
             return Err(Error::InvalidData);
         }
-        Ok(state.point())
+        Ok(state)
+    }
+
+    pub(super) fn read(&mut self) -> Result<Point, Error> {
+        self.read_state().map(State::point)
+    }
+
+    /// Reads `(hz, uv, read_margin)` in a single serialized hardware readback
+    /// and tags the current transition generation and state flags.
+    ///
+    /// When the runtime is quarantined, hardware I/O is skipped and the last
+    /// cached OPP snapshot is returned with `OPP_FLAG_QUARANTINED` set and
+    /// `OPP_FLAG_LIVE_HW` clear.
+    pub(super) fn snapshot(&mut self) -> Result<OppSnapshot, Error> {
+        {
+            let activity = self.meter.activity.lock();
+            if activity.quarantined {
+                return activity.cached_opp_snapshot().ok_or(Error::Quarantined);
+            }
+        }
+        let state = self.read_state()?;
+        let mut activity = self.meter.activity.lock();
+        if activity.quarantined {
+            return activity.cached_opp_snapshot().ok_or(Error::Quarantined);
+        }
+        let changed = activity.cached_opp.is_none_or(|cached| {
+            cached.hz != state.hz
+                || cached.uv != state.uv
+                || cached.read_margin != state.read_margin
+                || cached.max_hz != self.max_hz
+        });
+        if changed {
+            activity.record_opp(state, self.max_hz);
+        }
+        Ok(OppSnapshot {
+            hz: state.hz,
+            uv: state.uv,
+            read_margin: state.read_margin,
+            max_hz: self.max_hz,
+            seq: activity.opp_seq,
+            flags: activity.opp_flags(true),
+        })
     }
 
     fn switch(&mut self, target: Point, new_worker: bool) -> Result<(), Error> {
@@ -417,6 +523,7 @@ impl<H: Hardware> Governor<H> {
             let mut activity = self.meter.activity.lock();
             if activity.quarantined {
                 self.worker = Weak::new();
+                activity.worker = Weak::new();
                 return Err(Error::Quarantined);
             }
             match result {
@@ -424,6 +531,8 @@ impl<H: Hardware> Governor<H> {
                     self.point = point;
                     let was_suspended = activity.suspended;
                     activity.suspended = false;
+                    activity.worker = self.worker.clone();
+                    activity.record_opp(point.state(), self.max_hz);
                     // Repeated SetFreq calls must not starve an active window.
                     if new_worker {
                         self.previous_ns = (self.meter.clock)();
@@ -445,6 +554,8 @@ impl<H: Hardware> Governor<H> {
                         changed = true;
                     }
                     self.worker = Weak::new();
+                    activity.worker = Weak::new();
+                    activity.bump_opp_metadata();
                     (Err(error), changed)
                 }
             }
@@ -1583,5 +1694,177 @@ mod tests {
             woken_mask.load(Ordering::Acquire) & expected_buckets,
             expected_buckets
         );
+    }
+
+    #[test]
+    fn atomic_opp_snapshot_never_tears_under_concurrent_transitions() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::{
+            sync::{Arc as StdArc, Mutex as StdMutex},
+            thread,
+        };
+
+        const ITERATIONS: usize = 12_000;
+        let control = StdArc::new(StdMutex::new(Governor::with_max_hz(
+            RailAndMarginHw::new(ACTIVE),
+            clock,
+            PEAK.hz,
+        )));
+        let meter = control.lock().unwrap().meter.clone();
+        let worker = {
+            let mut guard = control.lock().unwrap();
+            let mut token = None;
+            assert_eq!(
+                guard.request(PEAK.hz, |w| {
+                    token = Some(w);
+                    Ok(())
+                }),
+                Ok(PEAK.hz)
+            );
+            token.unwrap()
+        };
+
+        let is_valid_opp = |snap: OppSnapshot| {
+            snap.max_hz == PEAK.hz
+                && OPPS.into_iter().any(|opp| {
+                    snap.hz == opp.hz && snap.uv == opp.uv && snap.read_margin == opp.read_margin()
+                })
+        };
+
+        let stop = StdArc::new(AtomicBool::new(false));
+        let live_reads = StdArc::new(AtomicUsize::new(0));
+        let cached_reads = StdArc::new(AtomicUsize::new(0));
+
+        let control_live = control.clone();
+        let stop_live = stop.clone();
+        let live_reads_c = live_reads.clone();
+        let live_reader = thread::spawn(move || {
+            let mut last_seq = 0u64;
+            let mut count = 0usize;
+            while count < ITERATIONS || !stop_live.load(Ordering::Acquire) {
+                let snap = control_live.lock().unwrap().snapshot().unwrap();
+                assert!(is_valid_opp(snap), "torn live OPP snapshot: {snap:?}");
+                assert_ne!(snap.flags & OPP_FLAG_LIVE_HW, 0);
+                assert_ne!(snap.flags & OPP_FLAG_GOVERNOR_ACTIVE, 0);
+                assert_eq!(snap.flags & (OPP_FLAG_SUSPENDED | OPP_FLAG_QUARANTINED), 0);
+                assert!(
+                    snap.seq >= last_seq,
+                    "live OPP seq regressed: {} < {}",
+                    snap.seq,
+                    last_seq
+                );
+                last_seq = snap.seq;
+                count += 1;
+                if count >= ITERATIONS && stop_live.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            live_reads_c.store(count, Ordering::Release);
+        });
+
+        let meter_cached = meter.clone();
+        let stop_cached = stop.clone();
+        let cached_reads_c = cached_reads.clone();
+        let cached_reader = thread::spawn(move || {
+            let mut last_seq = 0u64;
+            let mut count = 0usize;
+            while count < ITERATIONS || !stop_cached.load(Ordering::Acquire) {
+                let snap = meter_cached
+                    .cached_opp_snapshot()
+                    .expect("cached OPP must always be present");
+                assert!(is_valid_opp(snap), "torn cached OPP snapshot: {snap:?}");
+                assert_eq!(snap.flags & OPP_FLAG_LIVE_HW, 0);
+                assert_ne!(snap.flags & OPP_FLAG_GOVERNOR_ACTIVE, 0);
+                assert_eq!(snap.flags & (OPP_FLAG_SUSPENDED | OPP_FLAG_QUARANTINED), 0);
+                assert!(
+                    snap.seq >= last_seq,
+                    "cached OPP seq regressed: {} < {}",
+                    snap.seq,
+                    last_seq
+                );
+                last_seq = snap.seq;
+                count += 1;
+                if count >= ITERATIONS && stop_cached.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            cached_reads_c.store(count, Ordering::Release);
+        });
+
+        let targets = [IDLE, HIGH, PEAK, ACTIVE, PEAK, IDLE];
+        for step in 0..1_200 {
+            let target = targets[step % targets.len()];
+            let mut guard = control.lock().unwrap();
+            assert_eq!(
+                guard.request(target.hz, |_| panic!("duplicate worker")),
+                Ok(target.hz)
+            );
+        }
+        stop.store(true, Ordering::Release);
+        live_reader.join().unwrap();
+        cached_reader.join().unwrap();
+        drop(worker);
+
+        assert!(live_reads.load(Ordering::Acquire) >= ITERATIONS);
+        assert!(cached_reads.load(Ordering::Acquire) >= ITERATIONS);
+        // Dropping the worker immediately clears GOVERNOR_ACTIVE in cached snapshots.
+        let after_drop = meter.cached_opp_snapshot().unwrap();
+        assert_eq!(after_drop.flags & OPP_FLAG_GOVERNOR_ACTIVE, 0);
+    }
+
+    #[test]
+    fn opp_snapshot_propagates_suspended_and_quarantined_flags_without_hw_io_on_quarantine() {
+        let mut control = Governor::with_max_hz(RailAndMarginHw::new(ACTIVE), clock, PEAK.hz);
+        let initial_cached = control.meter.cached_opp_snapshot().unwrap();
+        assert_eq!(initial_cached.hz, ACTIVE.hz);
+        assert_eq!(initial_cached.uv, ACTIVE.uv);
+        assert_eq!(initial_cached.read_margin, ACTIVE.read_margin());
+        assert_eq!(initial_cached.max_hz, PEAK.hz);
+        assert_eq!(initial_cached.seq, 1);
+        assert_eq!(initial_cached.flags, 0);
+
+        let mut worker = None;
+        assert_eq!(
+            control.request(PEAK.hz, |w| {
+                worker = Some(w);
+                Ok(())
+            }),
+            Ok(PEAK.hz)
+        );
+        let _worker = worker.unwrap();
+        let live_peak = control.snapshot().unwrap();
+        assert_eq!(live_peak.hz, PEAK.hz);
+        assert_eq!(live_peak.uv, PEAK.uv);
+        assert_eq!(live_peak.read_margin, 1);
+        assert_eq!(live_peak.flags, OPP_FLAG_LIVE_HW | OPP_FLAG_GOVERNOR_ACTIVE);
+        assert!(live_peak.seq > initial_cached.seq);
+
+        // Trigger a fault during transition -> SUSPENDED flag latches and seq advances.
+        let seq_before_fault = live_peak.seq;
+        control.hw.writes = 0;
+        control.hw.fault = Some(StepFault::WriteFailAt(1));
+        assert_eq!(
+            control.request(IDLE.hz, |_| panic!("duplicate worker")),
+            Err(Error::InvalidData)
+        );
+        control.hw.fault = None;
+        let cached_suspended = control.meter.cached_opp_snapshot().unwrap();
+        assert!(cached_suspended.seq > seq_before_fault);
+        assert_eq!(cached_suspended.flags, OPP_FLAG_SUSPENDED);
+        let live_suspended = control.snapshot().unwrap();
+        assert_eq!(live_suspended.flags, OPP_FLAG_LIVE_HW | OPP_FLAG_SUSPENDED);
+
+        // Quarantine must advance seq, set QUARANTINED, and skip hardware readback.
+        let seq_before_q = live_suspended.seq;
+        control.meter.quarantine();
+        control.hw.fault = Some(StepFault::ReadFailAt(control.hw.writes, Error::PowerRead));
+        let cached_q = control.meter.cached_opp_snapshot().unwrap();
+        assert!(cached_q.seq > seq_before_q);
+        assert_ne!(cached_q.flags & OPP_FLAG_QUARANTINED, 0);
+        assert_eq!(cached_q.flags & OPP_FLAG_LIVE_HW, 0);
+        let snap_q = control
+            .snapshot()
+            .expect("quarantined snapshot skips HW read");
+        assert_eq!(snap_q, cached_q);
     }
 }
