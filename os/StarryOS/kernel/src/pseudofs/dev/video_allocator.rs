@@ -38,7 +38,7 @@ use crate::{
         FileLike, Kstat, PreparedFileDescriptor, dma_buf_seek,
         dmabuf::{
             ContiguousArraySync, ContiguousDmaBuf, DMA_BUF_IOCTL_SYNC, DMA_BUF_SET_NAME_A,
-            DMA_BUF_SET_NAME_B, DmaCacheSync, DmaCoherencyKind, dma32_device,
+            DMA_BUF_SET_NAME_B, DmaBufName, DmaCacheSync, DmaCoherencyKind, dma32_device,
             file_as_contiguous_dmabuf, validate_and_sync_dmabuf,
         },
         get_file_like, prepare_file_like,
@@ -222,6 +222,7 @@ pub(super) fn take_prepared_export() -> Option<PreparedFileDescriptor> {
 /// (`DRM_IOCTL_PRIME_FD_TO_HANDLE`) can consume UVC frames zero-copy without
 /// userspace frame copies.
 pub(crate) struct V4l2DmaBufFile {
+    name: DmaBufName,
     pages: Arc<ContiguousArray<u8>>,
     access_mode: u32,
 }
@@ -230,6 +231,7 @@ impl V4l2DmaBufFile {
     pub(crate) fn new(pages: Arc<ContiguousArray<u8>>, flags: u32) -> Self {
         Self {
             pages,
+            name: DmaBufName::new(),
             access_mode: flags & O_ACCMODE,
         }
     }
@@ -324,7 +326,7 @@ impl FileLike for V4l2DmaBufFile {
                 self.sync(flags)?;
                 Ok(0)
             }
-            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => Ok(0),
+            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => self.name.set(current, arg),
             _ => Err(StarryError::NotATty),
         }
     }

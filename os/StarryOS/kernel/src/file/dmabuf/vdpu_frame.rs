@@ -13,7 +13,7 @@ use linux_raw_sys::general::O_RDWR;
 
 use super::{
     ContiguousArraySync, ContiguousDmaBuf, DMA_BUF_IOCTL_SYNC, DMA_BUF_MASK, DMA_BUF_SET_NAME_A,
-    DMA_BUF_SET_NAME_B, DmaCacheSync, DmaCoherencyKind, FileLike, Kstat, dma_buf_seek,
+    DMA_BUF_SET_NAME_B, DmaBufName, DmaCacheSync, DmaCoherencyKind, FileLike, Kstat, dma_buf_seek,
     dma32_device, validate_and_sync_dmabuf,
 };
 use crate::{StarryError, StarryResult, mm::UserConstPtr, pseudofs::DeviceMmap, task::UserTaskRef};
@@ -21,6 +21,7 @@ use crate::{StarryError, StarryResult, mm::UserConstPtr, pseudofs::DeviceMmap, t
 /// Contiguous DMA32 pages with normal cacheable kernel and userspace mappings.
 /// Each mmap pins the allocation independently of the fd and queued VDPU jobs.
 pub(crate) struct VdpuFrame {
+    name: DmaBufName,
     pages: Arc<ContiguousArray<u8>>,
 }
 
@@ -41,6 +42,7 @@ impl VdpuFrame {
         // overwrite pixels produced by the first DMA on a recycled page.
         pages.prepare_for_device(0..size);
         Ok(Self {
+            name: DmaBufName::new(),
             pages: Arc::new(pages),
         })
     }
@@ -134,7 +136,7 @@ impl FileLike for VdpuFrame {
                 self.sync(UserConstPtr::<u64>::from(arg).read(current)?)?;
                 Ok(0)
             }
-            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => Ok(0),
+            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => self.name.set(current, arg),
             _ => Err(StarryError::NotATty),
         }
     }

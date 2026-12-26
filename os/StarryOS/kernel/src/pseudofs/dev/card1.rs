@@ -41,7 +41,7 @@ use crate::{
         dma_buf_seek,
         dmabuf::{
             ContiguousDmaBuf, DMA_BUF_IOCTL_SYNC, DMA_BUF_SET_NAME_A, DMA_BUF_SET_NAME_B,
-            DmaCacheSync, DmaCoherencyKind, resolve_any_contiguous_dmabuf,
+            DmaBufName, DmaCacheSync, DmaCoherencyKind, resolve_any_contiguous_dmabuf,
             validate_and_sync_dmabuf,
         },
         release_locks_on_close,
@@ -1886,6 +1886,7 @@ fn retry_deferred_gem_destroys() {
 }
 
 pub(crate) struct ExportedGemBuffer {
+    name: DmaBufName,
     range: PhysAddrRange,
     cpu_base: usize,
     cache_policy: GemCachePolicy,
@@ -1914,6 +1915,7 @@ impl ExportedGemBuffer {
         retainer: Arc<dyn Any + Send + Sync>,
     ) -> Self {
         Self {
+            name: DmaBufName::new(),
             range,
             cpu_base,
             cache_policy,
@@ -2031,7 +2033,7 @@ impl FileLike for ExportedGemBuffer {
                 self.sync(flags)?;
                 Ok(0)
             }
-            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => Ok(0),
+            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => self.name.set(current, arg),
             _ => Err(StarryError::NotATty),
         }
     }

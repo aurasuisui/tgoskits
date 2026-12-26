@@ -8,20 +8,25 @@
 //! fd is closed first; it is freed only when both the fd and every mmap drop.
 
 use alloc::{borrow::Cow, boxed::Box, sync::Arc};
-use core::{any::Any, ffi::{c_int, c_void}, mem::size_of, ptr};
+use core::{
+    any::Any,
+    ffi::{c_int, c_void},
+    mem::size_of,
+    ptr,
+};
 
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange};
 use axpoll::{IoEvents, Pollable};
 use dma_api::{CoherentArray, ContiguousArray, DmaError};
-use kdrm_core::{
-    drm_dma_buf_upstream::dma_buf_export,
-    drm_prime_upstream::{DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps},
-};
 use drm_kapi::{
-    config::{err_ptr, GFP_KERNEL, is_err},
+    config::{GFP_KERNEL, err_ptr, is_err},
     memory::{kfree, kmalloc},
     shmem::{self, File as LinuxKpiFile},
     types::{Scatterlist, SgTable},
+};
+use kdrm_core::{
+    drm_dma_buf_upstream::dma_buf_export,
+    drm_prime_upstream::{DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps},
 };
 use linux_raw_sys::general::O_RDWR;
 
@@ -32,10 +37,10 @@ const DMA_BUF_MASK: u64 = u32::MAX as u64;
 
 /// Linux `DMA_BUF_IOCTL_SYNC` (`_IOW('b', 0, __u64)`).
 pub const DMA_BUF_IOCTL_SYNC: u32 = 0x4008_6200;
-/// Linux `DMA_BUF_SET_NAME_A` (`_IOW('b', 1, __u32)` / u64 compat).
-pub const DMA_BUF_SET_NAME_A: u32 = 0x4008_6201;
-/// Linux `DMA_BUF_SET_NAME_B` (`_IOW('b', 4, __u64)`).
-pub const DMA_BUF_SET_NAME_B: u32 = 0x4008_6204;
+/// Linux `DMA_BUF_SET_NAME_A` (`_IOW('b', 1, __u32)`).
+pub const DMA_BUF_SET_NAME_A: u32 = 0x4004_6201;
+/// Linux `DMA_BUF_SET_NAME_B` (`_IOW('b', 1, __u64)`).
+pub const DMA_BUF_SET_NAME_B: u32 = 0x4008_6201;
 /// Linux `DMA_BUF_SYNC_READ`.
 pub const DMA_BUF_SYNC_READ: u64 = 1 << 0;
 /// Linux `DMA_BUF_SYNC_WRITE`.
@@ -43,6 +48,49 @@ pub const DMA_BUF_SYNC_WRITE: u64 = 1 << 1;
 /// Linux `DMA_BUF_SYNC_END` (clear for `DMA_BUF_SYNC_START`).
 pub const DMA_BUF_SYNC_END: u64 = 1 << 2;
 const DMA_BUF_SYNC_VALID_MASK: u64 = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END;
+
+/// UAPI byte limit including the terminating NUL.
+const DMA_BUF_NAME_LEN: usize = 32;
+
+/// Per-export label shared by duplicated descriptors. Names are byte strings,
+/// and a failed user copy must leave the previous label intact.
+pub(crate) struct DmaBufName(ax_sync::Mutex<Option<[u8; DMA_BUF_NAME_LEN]>>);
+
+impl DmaBufName {
+    pub(crate) fn new() -> Self {
+        Self(ax_sync::Mutex::new(None))
+    }
+
+    pub(crate) fn set(
+        &self,
+        current: &crate::task::UserTaskRef,
+        arg: usize,
+    ) -> StarryResult<usize> {
+        if arg == 0 {
+            return Err(StarryError::BadAddress);
+        }
+        self.set_with(|offset| {
+            let address = arg.checked_add(offset).ok_or(StarryError::BadAddress)?;
+            UserConstPtr::<u8>::from(address)
+                .read(current)
+                .map_err(|_| StarryError::BadAddress)
+        })
+    }
+
+    fn set_with(&self, mut read: impl FnMut(usize) -> StarryResult<u8>) -> StarryResult<usize> {
+        // Stop at the first NUL, even if the next page is inaccessible.
+        // Never fault on a userspace address while holding the name lock.
+        let mut name = [0; DMA_BUF_NAME_LEN];
+        for (offset, byte) in name.iter_mut().enumerate() {
+            *byte = read(offset)?;
+            if *byte == 0 {
+                *self.0.lock() = Some(name);
+                return Ok(0);
+            }
+        }
+        Err(StarryError::InvalidInput)
+    }
+}
 
 /// Cache coherency class of a shareable contiguous DMA-BUF.
 #[allow(dead_code)]
@@ -131,6 +179,7 @@ struct DmaBufAlloc {
 
 /// A contiguous, DMA-coherent buffer exposed as a dma-buf file.
 pub struct DmaBufFile {
+    name: DmaBufName,
     alloc: Arc<DmaBufAlloc>,
     /// Root LinuxKPI file reference for the common DRM DMA-BUF identity.
     /// The exported private owner retains the allocation, never this wrapper,
@@ -162,6 +211,7 @@ impl DmaBufFile {
                 _ => StarryError::NoMemory,
             })?;
         Ok(Self {
+            name: DmaBufName::new(),
             alloc: Arc::new(DmaBufAlloc { dma, size }),
             drm_file: Mutex::new(0),
         })
@@ -506,7 +556,7 @@ impl FileLike for DmaBufFile {
                 validate_and_sync_dmabuf(flags, self.alloc.size, None)?;
                 Ok(0)
             }
-            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => Ok(0),
+            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => self.name.set(current, arg),
             _ => Err(StarryError::NotATty),
         }
     }
@@ -529,6 +579,32 @@ mod tests {
 
     use self::std::alloc::{alloc_zeroed, dealloc};
     use super::*;
+
+    #[test]
+    fn dmabuf_set_name_matches_both_abi_widths_and_commits_only_terminated_names() {
+        assert_eq!(DMA_BUF_SET_NAME_A, 0x4004_6201);
+        assert_eq!(DMA_BUF_SET_NAME_B, 0x4008_6201);
+        let name = Arc::new(DmaBufName::new());
+        let dup = name.clone();
+        assert!(name.0.lock().is_none());
+        assert_eq!(dup.set_with(|i| Ok(b"frame\0"[i])).unwrap(), 0);
+        assert_eq!(&name.0.lock().unwrap()[..6], b"frame\0");
+        assert_eq!(name.set_with(|i| Ok([0][i])).unwrap(), 0);
+        assert_eq!(*dup.0.lock(), Some([0; 32]));
+        let mut limit = [0xff; 32];
+        limit[31] = 0;
+        assert_eq!(dup.set_with(|i| Ok(limit[i])).unwrap(), 0);
+        assert_eq!(*name.0.lock(), Some(limit));
+        assert!(matches!(
+            name.set_with(|i| Ok([b'x'; 32][i])),
+            Err(StarryError::InvalidInput)
+        ));
+        assert!(matches!(
+            dup.set_with(|i| b"bad".get(i).copied().ok_or(StarryError::BadAddress)),
+            Err(StarryError::BadAddress)
+        ));
+        assert_eq!(*name.0.lock(), Some(limit));
+    }
 
     struct TestDma;
 
