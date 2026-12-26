@@ -26,7 +26,7 @@ use starry_vm::VmError;
 pub(crate) use super::video_allocator::V4l2DmaBufFile;
 use crate::{
     StarryError, StarryResult,
-    file::{File as KernelFile, FileLike, Kstat, current_fd_table, release_locks_on_close},
+    file::{File as KernelFile, FileLike, Kstat},
     mm::{vm_read_slice, vm_write_slice},
     pseudofs::{DeviceMmap, DeviceOps},
     task::{
@@ -299,24 +299,29 @@ impl V4l2File {
             }
         }
 
-        match self
+        let is_export = matches!(ioctl, VideoIoctl::Modern(IoctlCmd::ExpBuf));
+        let result = self
             .inner
-            .handle_ioctl(&self.session, ioctl, &mut buf[..size])
-        {
+            .handle_ioctl(&self.session, ioctl, &mut buf[..size]);
+        // Extract the reservation on *both* success and error, before any
+        // faultable copy. Dropping it only releases our unpublished slot.
+        let pending = if is_export {
+            super::video_allocator::take_prepared_export()
+        } else {
+            None
+        };
+        match result {
             Ok(()) => {
-                if size > 0
-                    && arg != 0
-                    && let Err(err) = vm_write_slice(current, arg as *mut u8, &buf[..size])
-                {
-                    // Roll back a freshly installed `VIDIOC_EXPBUF` fd if copying
-                    // `v4l2_exportbuffer` back to userspace faults so the caller
-                    // never leaks an unreachable DMA-BUF descriptor.
-                    if matches!(ioctl, VideoIoctl::Modern(IoctlCmd::ExpBuf))
-                        && let Some(fd) = extract_expbuf_fd(&buf[..size])
-                    {
-                        rollback_exported_v4l2_fd(fd);
+                let copy_out =
+                    || vm_write_slice(current, arg as *mut u8, &buf[..size]).map_err(vm_to_vfs);
+                if is_export {
+                    let pending = pending.ok_or(VfsError::Io)?;
+                    if extract_expbuf_fd(&buf[..size]) != Some(pending.fd()) {
+                        return Err(VfsError::Io);
                     }
-                    return Err(vm_to_vfs(err));
+                    publish_after_copy(copy_out, || pending.install())?;
+                } else if size > 0 && arg != 0 {
+                    copy_out()?;
                 }
                 self.drain_events();
                 Ok(0)
@@ -338,22 +343,15 @@ fn extract_expbuf_fd(buf: &[u8]) -> Option<i32> {
     (exp.fd >= 0).then_some(exp.fd)
 }
 
-pub(super) fn should_rollback_v4l2_fd(file: &Arc<dyn FileLike>) -> bool {
-    file.is::<V4l2DmaBufFile>()
-}
-
-fn rollback_exported_v4l2_fd(fd: i32) {
-    let removed = {
-        let table = current_fd_table();
-        let mut table = table.write();
-        let matches = table
-            .get(fd as usize)
-            .is_some_and(|descriptor| should_rollback_v4l2_fd(&descriptor.inner));
-        matches.then(|| table.remove(fd as usize)).flatten()
-    };
-    if let Some(descriptor) = removed {
-        release_locks_on_close(descriptor);
-    }
+/// The fd is still reserved while user memory can fault. The closure owns
+/// the reservation, so an error cannot remove any installed descriptor.
+pub(super) fn publish_after_copy(
+    copy_out: impl FnOnce() -> VfsResult<()>,
+    install: impl FnOnce(),
+) -> VfsResult<()> {
+    copy_out()?;
+    install();
+    Ok(())
 }
 
 impl Drop for V4l2File {
@@ -710,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_fd_predicate_rejects_unrelated_file_types() {
+    fn expbuf_copy_fault_cannot_remove_an_unrelated_descriptor() {
         struct DummyFile;
         impl Pollable for DummyFile {
             fn poll(&self) -> IoEvents {
@@ -735,6 +733,21 @@ mod tests {
             }
         }
         let unrelated: Arc<dyn FileLike> = Arc::new(DummyFile);
-        assert!(!should_rollback_v4l2_fd(&unrelated));
+        let mut table = crate::file::FileTable::new();
+        let fd = table
+            .add(crate::file::FileDescriptor {
+                inner: unrelated.clone(),
+                cloexec: false,
+            })
+            .ok()
+            .unwrap();
+        assert_eq!(
+            publish_after_copy(
+                || Err(VfsError::BadAddress),
+                || panic!("installed on fault")
+            ),
+            Err(VfsError::BadAddress)
+        );
+        assert!(Arc::ptr_eq(&table.get(fd).unwrap().inner, &unrelated));
     }
 }

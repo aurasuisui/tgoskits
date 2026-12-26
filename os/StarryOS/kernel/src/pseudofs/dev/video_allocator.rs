@@ -35,13 +35,13 @@ use linux_raw_sys::general::{O_ACCMODE, O_CLOEXEC, O_RDWR, O_WRONLY};
 use crate::{
     StarryError, StarryResult,
     file::{
-        FileLike, Kstat, add_file_like, dma_buf_seek,
+        FileLike, Kstat, PreparedFileDescriptor, dma_buf_seek,
         dmabuf::{
             ContiguousArraySync, ContiguousDmaBuf, DMA_BUF_IOCTL_SYNC, DMA_BUF_SET_NAME_A,
             DMA_BUF_SET_NAME_B, DmaCacheSync, DmaCoherencyKind, dma32_device,
             file_as_contiguous_dmabuf, validate_and_sync_dmabuf,
         },
-        get_file_like,
+        get_file_like, prepare_file_like,
     },
     mm::UserConstPtr,
     pseudofs::DeviceMmap,
@@ -202,6 +202,18 @@ impl VbMemOps for VirtualAllocator {
             .clone();
         Some((entry.pages.clone(), entry))
     }
+}
+
+// The portable V4L2 dispatcher only returns an integer fd. Hand its
+// unpublished slot to the calling thread across the synchronous dispatcher.
+// A generation-bearing thread id (not a process or fd number) isolates
+// concurrent exports. Neither copy_to_user nor fd-table work holds this lock.
+static PREPARED_EXPORTS: ax_sync::Mutex<BTreeMap<u64, PreparedFileDescriptor>> =
+    ax_sync::Mutex::new(BTreeMap::new());
+
+pub(super) fn take_prepared_export() -> Option<PreparedFileDescriptor> {
+    let thread = crate::task::current_user_task().id().as_u64();
+    PREPARED_EXPORTS.lock().remove(&thread)
 }
 
 /// A V4L2-exported DMA-BUF file backed by a DMA32 cacheable contiguous buffer.
@@ -437,7 +449,10 @@ impl ContiguousVideoAllocator {
         }
     }
 
-    fn assign_fallback_plane_offsets(&self, planes: &[MemPlane]) -> Result<Vec<MemPlane>, V4l2Error> {
+    fn assign_fallback_plane_offsets(
+        &self,
+        planes: &[MemPlane],
+    ) -> Result<Vec<MemPlane>, V4l2Error> {
         let mut remapped: Vec<MemPlane> = Vec::with_capacity(planes.len());
         for plane in planes {
             let Some(ptr) = NonNull::new(plane.as_ptr()) else {
@@ -630,7 +645,16 @@ impl VbMemOps for ContiguousVideoAllocator {
     fn export_dmabuf_fd(&self, plane: &MemPlane, flags: u32) -> Result<i32, V4l2Error> {
         let exported: Arc<dyn FileLike> = self.build_exported_file(plane, flags)?;
         let cloexec = (flags & O_CLOEXEC) != 0;
-        add_file_like(exported, cloexec).map_err(|_| V4l2Error::NoMemory)
+        let pending =
+            prepare_file_like(|| Ok(exported), cloexec).map_err(|_| V4l2Error::NoMemory)?;
+        let fd = pending.fd();
+        let thread = crate::task::current_user_task().id().as_u64();
+        let mut exports = PREPARED_EXPORTS.lock();
+        let alloc::collections::btree_map::Entry::Vacant(slot) = exports.entry(thread) else {
+            return Err(V4l2Error::Busy);
+        };
+        slot.insert(pending);
+        Ok(fd)
     }
 
     fn attach_dmabuf(&self, fd: i32, min_size: u32) -> Result<MemPlane, V4l2Error> {
@@ -769,12 +793,73 @@ mod tests {
                 if range.start.as_usize() == 0x5000_0000 && range.size() == 8192
         ));
         exported.sync(DMA_BUF_SYNC_READ).unwrap();
-        exported.sync(DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END).unwrap();
+        exported
+            .sync(DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END)
+            .unwrap();
         assert_eq!(op.invalidated.load(Ordering::SeqCst), 8192);
         assert_eq!(op.cleaned.load(Ordering::SeqCst), 16384);
 
         let as_file: Arc<dyn FileLike> = exported.clone();
-        assert!(super::super::video::should_rollback_v4l2_fd(&as_file));
+        // A failed copy drops only the unpublished export. Neither a different
+        // video buffer nor a new descriptor for the same object is removed.
+        {
+            use axfs_ng_vfs::VfsError;
+
+            use super::super::video::publish_after_copy;
+            use crate::file::{FileDescriptor, FileTable};
+            let other: Arc<dyn FileLike> = alloc.build_exported_file(&planes[0], O_RDWR).unwrap();
+            assert!(!Arc::ptr_eq(&other, &as_file));
+            for replacement in [None, Some(other), Some(as_file.clone())] {
+                let mut table = FileTable::new();
+                if let Some(file) = &replacement {
+                    assert!(
+                        table
+                            .add_at(
+                                7,
+                                FileDescriptor {
+                                    inner: file.clone(),
+                                    cloexec: false
+                                }
+                            )
+                            .is_ok()
+                    );
+                }
+                let before = Arc::strong_count(&as_file);
+                let pending = as_file.clone();
+                let result = publish_after_copy(
+                    || Err(VfsError::BadAddress),
+                    move || {
+                        drop(pending);
+                        panic!("copy failure must cancel the export")
+                    },
+                );
+                assert_eq!(result, Err(VfsError::BadAddress));
+                assert_eq!(Arc::strong_count(&as_file), before);
+                match replacement {
+                    Some(file) => assert!(Arc::ptr_eq(&table.get(7).unwrap().inner, &file)),
+                    None => assert!(table.get(7).is_none()),
+                }
+            }
+            let mut table = FileTable::new();
+            publish_after_copy(
+                || Ok(()),
+                || {
+                    assert!(
+                        table
+                            .add_at(
+                                7,
+                                FileDescriptor {
+                                    inner: as_file.clone(),
+                                    cloexec: true
+                                }
+                            )
+                            .is_ok()
+                    );
+                },
+            )
+            .unwrap();
+            assert!(Arc::ptr_eq(&table.get(7).unwrap().inner, &as_file));
+        }
         let resolved = file_as_contiguous_dmabuf(as_file)
             .expect("V4l2DmaBufFile must resolve through unified ContiguousDmaBuf");
         assert_eq!(resolved.dma_phys_base(), 0x5000_0000);
@@ -792,9 +877,7 @@ mod tests {
             alloc.attach_file_dmabuf(ro_exported.clone(), 4096).err(),
             Some(V4l2Error::AccessDenied)
         );
-        let wo_exported = alloc
-            .build_exported_file(&planes[0], O_WRONLY)
-            .unwrap();
+        let wo_exported = alloc.build_exported_file(&planes[0], O_WRONLY).unwrap();
         assert_eq!(wo_exported.open_flags(), O_WRONLY);
         let wo_plane = alloc.attach_file_dmabuf(wo_exported, 4096).unwrap();
         alloc.detach_dmabuf(&wo_plane);
