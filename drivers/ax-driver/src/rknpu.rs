@@ -4146,6 +4146,70 @@ mod tests {
     }
 
     #[test]
+    fn head_probe_release_and_registration_race_retry_admission_once() {
+        struct Probe<'a> {
+            held: Option<CoreLease<'a>>,
+            hit: bool,
+            probes: usize,
+            parks: usize,
+        }
+        impl CoreCompletionWaiter for Probe<'_> {
+            fn wait_for_cores(&mut self, _: u32, _: SubmitDeadline, _: u64, _: u64) {
+                unreachable!()
+            }
+        }
+        impl SubmitWaiter for Probe<'_> {
+            fn try_short_handoff(&mut self, _: u64, _: u64, ready: &dyn Fn() -> bool) -> bool {
+                self.probes += 1;
+                assert!(!ready());
+                if self.hit {
+                    drop(self.held.take());
+                    assert!(ready());
+                }
+                ready()
+            }
+            fn wait_scheduler(&mut self, bucket: usize, _: u64, _: u64, ready: &dyn Fn() -> bool) {
+                self.parks += 1;
+                assert!(self.parks <= 1);
+                assert_eq!(bucket, 0);
+                drop(self.held.take());
+                assert!(ready());
+            }
+        }
+        for hit in [false, true] {
+            let (rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+            rt.set_sched_waker(SchedWaker::Static(|_| {}));
+            let held = rt
+                .acquire_cores(RKNPU_CORE0_MASK, true, 0, || 1, &mut || {})
+                .unwrap();
+            let mut waiter = Probe {
+                held: Some(held),
+                hit,
+                probes: 0,
+                parks: 0,
+            };
+            let mut metrics = Admission::default();
+            let next = rt
+                .acquire_measured_with_waiter(
+                    RKNPU_CORE0_MASK,
+                    false,
+                    10,
+                    || 2,
+                    &mut waiter,
+                    &mut metrics,
+                )
+                .unwrap();
+            assert!(metrics.queued);
+            assert_eq!((waiter.probes, waiter.parks), (1, usize::from(!hit)));
+            assert_eq!(rt.telemetry_snapshot().per_core_busy_ns[0], 0);
+            drop(next);
+            let sched = rt.scheduler.lock();
+            assert!(sched.waiters.is_empty());
+            assert_eq!(sched.busy_mask, 0);
+        }
+    }
+
+    #[test]
     fn blocking_core_lease_drop_records_busy_ns_before_waking_successor() {
         let (rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
         let observed_busy_in_waker = StdArc::new(AtomicU64::new(u64::MAX));
