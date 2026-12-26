@@ -324,6 +324,21 @@ fn rknpu_irq_handler(core_idx: usize) -> ax_runtime::hal::irq::IrqReturn {
     handle_rknpu_irq_event(core_idx, rknpu::ack_irq_from_isr(core_idx))
 }
 
+// A failed fixed request has already been detached by the IRQ registry.
+// Retry with the existing platform route, never register a second action
+// after a successful request.
+fn request_completion_irq<T, E>(
+    preferred: Option<usize>,
+    mut request: impl FnMut(Option<usize>) -> Result<T, E>,
+) -> Result<T, E> {
+    if let Some(cpu) = preferred
+        && let Ok(reg) = request(Some(cpu))
+    {
+        return Ok(reg);
+    }
+    request(None)
+}
+
 fn register_rknpu_irqs() -> [Option<IrqRegistration>; RKNPU_MAX_CORES] {
     let bindings = rknpu::binding_irqs();
     let mut registrations: [Option<IrqRegistration>; RKNPU_MAX_CORES] = [None, None, None];
@@ -338,14 +353,37 @@ fn register_rknpu_irqs() -> [Option<IrqRegistration>; RKNPU_MAX_CORES] {
                 continue;
             }
         };
-        let registration =
-            match request_shared_disabled(irq, move |_ctx| rknpu_irq_handler(core_idx)) {
-                Ok(reg) => reg,
-                Err(err) => {
-                    warn!("card1: failed to request RKNPU core {core_idx} IRQ {irq:?}: {err:?}");
-                    continue;
-                }
+        let registration = match request_completion_irq(rknpu::preferred_irq_cpu(core_idx), |cpu| {
+            use ax_runtime::hal::irq::{
+                self, AutoEnable, CpuId, IrqAffinity, IrqRequest, ShareMode,
             };
+            let handler = move |_ctx| rknpu_irq_handler(core_idx);
+            let Some(cpu) = cpu else {
+                return request_shared_disabled(irq, handler);
+            };
+            let request = IrqRequest::new(handler)
+                .share_mode(ShareMode::Shared)
+                .auto_enable(AutoEnable::No)
+                .affinity(IrqAffinity::Fixed(CpuId(cpu)));
+            match irq::request_irq(irq, request) {
+                Ok(handle) => {
+                    info!("card1: RKNPU core {core_idx} IRQ {irq:?} routed to CPU {cpu}");
+                    Ok(IrqRegistration::new(handle))
+                }
+                Err(err) => {
+                    warn!(
+                        "card1: RKNPU IRQ {irq:?} CPU {cpu} unavailable: {err:?}, trying default"
+                    );
+                    Err(err)
+                }
+            }
+        }) {
+            Ok(reg) => reg,
+            Err(err) => {
+                warn!("card1: failed to request RKNPU core {core_idx} IRQ {irq:?}: {err:?}");
+                continue;
+            }
+        };
         if let Err(err) = registration.enable() {
             warn!("card1: failed to enable RKNPU core {core_idx} IRQ {irq:?}: {err:?}");
             continue;
@@ -2925,6 +2963,28 @@ mod tests {
         assert_eq!(edge.max_size, 0x4000);
         assert_eq!(edge.remove(tie), Ok(503));
         assert_eq!(edge.max_size, 0x1000);
+    }
+
+    #[test]
+    fn irq_affinity_retries_only_failed_fixed_requests() {
+        for (preferred, fail_fixed, fail_any, expected) in [
+            (Some(4), false, false, alloc::vec![Some(4)]),
+            (Some(5), true, false, alloc::vec![Some(5), None]),
+            (None, false, false, alloc::vec![None]),
+            (Some(4), true, true, alloc::vec![Some(4), None]),
+        ] {
+            let mut calls = Vec::new();
+            let result = request_completion_irq(preferred, |cpu| {
+                calls.push(cpu);
+                if cpu.is_some() && fail_fixed || cpu.is_none() && fail_any {
+                    Err(())
+                } else {
+                    Ok(cpu)
+                }
+            });
+            assert_eq!(calls, expected);
+            assert_eq!(result.is_err(), fail_any);
+        }
     }
 
     #[test]

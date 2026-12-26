@@ -1535,6 +1535,28 @@ pub fn is_available() -> bool {
     rdrive::get_one::<RknpuDevice>().is_some()
 }
 
+// RK3576 CPU nodes use Aff1=1 for the four A72s. Never interpret a
+// firmware id as a logical index (the boot CPU can change enumeration).
+fn completion_cpu(
+    chip: RknpuType,
+    core: usize,
+    resolve: impl FnOnce(usize) -> Option<usize>,
+) -> Option<usize> {
+    if chip != RknpuType::Rk3576 || core >= 2 {
+        return None;
+    }
+    resolve(0x100 + core)
+}
+
+/// Preferred online CPU for a fixed NPU SPI. Other SoCs retain platform routing.
+pub fn preferred_irq_cpu(core: usize) -> Option<usize> {
+    completion_cpu(
+        get_runtime().ok()?.rknpu_type,
+        core,
+        axklib::cpu::resolve_logical_index,
+    )
+}
+
 /// Returns the discovered per-core FDT interrupt bindings for the registered
 /// RKNPU device (`[None; RKNPU_MAX_CORES]` when absent or polling-only).
 pub fn binding_irqs() -> [Option<BindingIrq>; RKNPU_MAX_CORES] {
@@ -2051,6 +2073,20 @@ mod tests {
             RknpuRuntime::from_rknpu(npu, resets).expect("mock RknpuRuntime should succeed"),
         );
         (runtime, pages)
+    }
+
+    #[test]
+    fn completion_affinity_uses_firmware_mapping_and_fails_open() {
+        let mapping = |id| match id {
+            0x100 => Some(6),
+            0x101 => Some(2),
+            _ => panic!(),
+        };
+        assert_eq!(completion_cpu(RknpuType::Rk3576, 0, mapping), Some(6));
+        assert_eq!(completion_cpu(RknpuType::Rk3576, 1, mapping), Some(2));
+        assert_eq!(completion_cpu(RknpuType::Rk3576, 2, mapping), None);
+        assert_eq!(completion_cpu(RknpuType::Rk3576, 1, |_| None), None);
+        assert_eq!(completion_cpu(RknpuType::Rk3588, 0, |_| panic!()), None);
     }
 
     #[test]

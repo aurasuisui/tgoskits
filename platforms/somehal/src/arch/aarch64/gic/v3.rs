@@ -213,7 +213,19 @@ pub fn irq_set_affinity(
     };
     super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
         let intid = checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
+        // The GIC setter logs and discards route-write failures. Verify a
+        // fixed SPI before the registry advertises the requested affinity.
+        let verify = target.is_some() && irq.hwirq.0 < 1020;
+        let previous = if verify {
+            gic.get_target_cpu(intid)
+        } else {
+            None
+        };
         gic.set_target_cpu(intid, target);
+        if verify && gic.get_target_cpu(intid) != target {
+            gic.set_target_cpu(intid, previous);
+            return Err(crate::irq::IrqError::Controller);
+        }
         Ok::<(), crate::irq::IrqError>(())
     })??;
     Ok(())
