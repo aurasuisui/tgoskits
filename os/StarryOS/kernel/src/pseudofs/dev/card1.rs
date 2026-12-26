@@ -1319,10 +1319,9 @@ impl Card1File {
         let mut driver_args = *args;
         driver_args.core_mask = core_mask;
         let active_core_count = Self::active_core_count(core_mask);
-        let active_subcore_indices = Self::active_subcore_task_indices(core_mask);
-        let active_subcore_indices = active_subcore_indices.collect::<Vec<_>>();
+        let mut active_subcore_indices = Self::active_subcore_task_indices(core_mask).peekable();
         let only_active_subcore_idx = active_subcore_indices
-            .first()
+            .peek()
             .copied()
             .ok_or(VfsError::InvalidData)?;
         if active_core_count == 1
@@ -2531,6 +2530,24 @@ mod tests {
             &stats[..16],
             &[0, 0, 1, 1, 2, 0, 0, 0, 0, 0, 1, 2, 1, 13, 1, 0]
         );
+    }
+
+    #[test]
+    fn peek_keeps_the_first_selected_task_slot_for_validation() {
+        for (mask, expected) in [
+            (0, &[][..]),
+            (1, &[0]),
+            (2, &[1]),
+            (3, &[0, 1]),
+            (4, &[2]),
+            (5, &[0, 2]),
+            (6, &[1, 2]),
+            (7, &[2, 3, 4]),
+        ] {
+            let mut slots = Card1File::active_subcore_task_indices(mask).peekable();
+            assert_eq!(slots.peek().copied(), expected.first().copied());
+            assert!(slots.eq(expected.iter().copied()));
+        }
     }
 
     #[test]
