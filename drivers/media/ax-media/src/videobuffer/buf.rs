@@ -121,6 +121,8 @@ pub struct VbBuffer {
     pub bytesused: u32,
     pub sequence: u32,
     pub timestamp: Timestamp,
+    pub dmabuf_fd: Option<i32>,
+    pub dmabuf_length: u32,
 }
 
 /// 活动缓冲句柄——仅含裸指针与索引

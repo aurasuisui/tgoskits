@@ -310,25 +310,28 @@ impl<H: UvcHandle, M: VbMemOps + 'static> IoctlOps for UvcDevice<H, M> {
         if req.ty != BufType::VIDEO_CAPTURE {
             return Err(V4l2Error::InvalidArgument);
         }
-        if req.memory != Memory::MMAP {
-            return Err(V4l2Error::InvalidArgument);
-        }
+        let dmabuf_supported = self.pool.supports_dmabuf();
+        let caps = if dmabuf_supported {
+            buffer::BufCapabilities::SUPPORTS_MMAP | buffer::BufCapabilities::SUPPORTS_DMABUF
+        } else {
+            buffer::BufCapabilities::SUPPORTS_MMAP
+        };
         let sizeimage = {
             let bytes = self.active_format_ref().max_frame_size;
             if bytes != 0 { bytes } else { 300 * 1024 }
         };
         let q = &self.pool;
-        if req.count == 0 {
-            q.reqbufs(0, &[sizeimage])?;
-            req.count = 0;
-            req.capabilities = buffer::BufCapabilities::SUPPORTS_MMAP;
-            req.flags = 0;
-            req.reserved = [0; 3];
-            return Ok(());
+        match req.memory {
+            Memory::MMAP => {
+                q.reqbufs(req.count, &[sizeimage])?;
+            }
+            Memory::DMABUF if dmabuf_supported => {
+                q.reqbufs_dmabuf(req.count, &[sizeimage])?;
+            }
+            _ => return Err(V4l2Error::InvalidArgument),
         }
-        q.reqbufs(req.count, &[sizeimage])?;
         req.count = q.num_buffers();
-        req.capabilities = buffer::BufCapabilities::SUPPORTS_MMAP;
+        req.capabilities = caps;
         req.flags = 0;
         req.reserved = [0; 3];
         Ok(())
@@ -339,21 +342,32 @@ impl<H: UvcHandle, M: VbMemOps + 'static> IoctlOps for UvcDevice<H, M> {
             return Err(V4l2Error::InvalidArgument);
         }
         let q = &self.pool;
+        let memory = q.memory();
         let vb = q
             .buffer_snapshot(buf.index)
             .ok_or(V4l2Error::InvalidArgument)?;
 
-        let plane = vb.planes.first().ok_or(V4l2Error::InvalidArgument)?;
         buf.ty = BufType::VIDEO_CAPTURE;
-        buf.length = plane.length;
-        buf.m.offset = plane.offset as u32;
-        buf.memory = Memory::MMAP;
+        buf.memory = memory;
         buf.field = Field::NO_FIELD;
         buf.timecode = Timecode::default();
         buf.reserved2 = 0;
         buf.request_fd = 0;
 
-        let mut flags = buffer::BufFlags::MAPPED | buffer::BufFlags::TIMESTAMP_MONOTONIC;
+        let mut flags = buffer::BufFlags::TIMESTAMP_MONOTONIC;
+        match memory {
+            Memory::MMAP => {
+                let plane = vb.planes.first().ok_or(V4l2Error::InvalidArgument)?;
+                buf.length = plane.length;
+                buf.m.offset = plane.offset as u32;
+                flags |= buffer::BufFlags::MAPPED;
+            }
+            Memory::DMABUF => {
+                buf.length = vb.dmabuf_length;
+                buf.m.fd = vb.dmabuf_fd.unwrap_or(-1);
+            }
+            _ => return Err(V4l2Error::InvalidArgument),
+        }
         match vb.state {
             BufferState::Ready | BufferState::Active => flags |= buffer::BufFlags::QUEUED,
             BufferState::Done => {
@@ -379,10 +393,27 @@ impl<H: UvcHandle, M: VbMemOps + 'static> IoctlOps for UvcDevice<H, M> {
     }
 
     fn qbuf(&mut self, buf: &mut buffer::Buffer) -> ax_media::Result<()> {
-        if buf.ty != BufType::VIDEO_CAPTURE || buf.memory != Memory::MMAP {
+        if buf.ty != BufType::VIDEO_CAPTURE {
             return Err(V4l2Error::InvalidArgument);
         }
-        self.pool.qbuf(buf.index)?;
+        let memory = self.pool.memory();
+        if buf.memory != memory {
+            return Err(V4l2Error::InvalidArgument);
+        }
+        match memory {
+            Memory::MMAP => {
+                self.pool.qbuf(buf.index)?;
+            }
+            Memory::DMABUF => {
+                // SAFETY: `buf.memory == Memory::DMABUF`, so `m.fd` is active.
+                let fd = unsafe { buf.m.fd };
+                let length = self
+                    .pool
+                    .qbuf_dmabuf_with_length(buf.index, fd, buf.length)?;
+                buf.length = length;
+            }
+            _ => return Err(V4l2Error::InvalidArgument),
+        }
         buf.flags = buffer::BufFlags::QUEUED;
         Ok(())
     }
@@ -401,6 +432,7 @@ impl<H: UvcHandle, M: VbMemOps + 'static> IoctlOps for UvcDevice<H, M> {
         if !q.is_readable() {
             return Err(V4l2Error::WouldBlock);
         }
+        let memory = q.memory();
         let idx = q.dqbuf()?;
         let vb = q.buffer_snapshot(idx).ok_or(V4l2Error::InvalidArgument)?;
         let (bytesused, sequence, timestamp) = (vb.bytesused, vb.sequence, vb.timestamp);
@@ -411,10 +443,26 @@ impl<H: UvcHandle, M: VbMemOps + 'static> IoctlOps for UvcDevice<H, M> {
         buf.timestamp = timestamp.timeval();
         buf.field = Field::NO_FIELD;
         buf.sequence = sequence;
-        buf.memory = Memory::MMAP;
+        buf.memory = memory;
         buf.ty = BufType::VIDEO_CAPTURE;
-        buf.length = vb.planes.first().map(|p| p.length).unwrap_or(0);
-        buf.m.offset = vb.planes.first().map(|p| p.offset as u32).unwrap_or(0);
+        match memory {
+            Memory::MMAP => {
+                buf.length = vb.planes.first().map(|p| p.length).unwrap_or(0);
+                buf.m.offset = vb.planes.first().map(|p| p.offset as u32).unwrap_or(0);
+            }
+            Memory::DMABUF => {
+                buf.length = vb.dmabuf_length;
+                buf.m.fd = vb.dmabuf_fd.unwrap_or(-1);
+            }
+            _ => return Err(V4l2Error::InvalidArgument),
+        }
+        Ok(())
+    }
+
+    fn expbuf(&self, exp: &mut buffer::Exportbuffer) -> ax_media::Result<()> {
+        validate_expbuf_args(exp)?;
+        exp.fd = self.pool.expbuf(exp.index, exp.plane, exp.flags)?;
+        exp.reserved = [0; 11];
         Ok(())
     }
 
@@ -539,6 +587,19 @@ impl<H: UvcHandle, M: VbMemOps + 'static> IoctlOps for UvcDevice<H, M> {
     }
 }
 
+fn validate_expbuf_args(exp: &buffer::Exportbuffer) -> ax_media::Result<()> {
+    // Linux `VIDIOC_EXPBUF` permits only `O_ACCMODE` (`O_RDONLY=0`, `O_WRONLY=1`,
+    // `O_RDWR=2`; mode `3` is invalid) and `O_CLOEXEC` (`0x80000`).
+    const EXPBUF_VALID_FLAGS: u32 = 0x3 | 0x80000;
+    if exp.ty != BufType::VIDEO_CAPTURE || exp.plane != 0 {
+        return Err(V4l2Error::InvalidArgument);
+    }
+    if exp.flags & !EXPBUF_VALID_FLAGS != 0 || (exp.flags & 0x3) == 0x3 {
+        return Err(V4l2Error::InvalidArgument);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::{sync::Arc, vec::Vec};
@@ -611,6 +672,46 @@ mod tests {
         assert_eq!(
             *calls.lock().unwrap(),
             [(true, 0), (true, 3), (false, 0), (true, 0), (true, 3),]
+        );
+    }
+
+    #[test]
+    fn expbuf_arg_validation_enforces_capture_plane0_and_linux_flags() {
+        let valid = buffer::Exportbuffer {
+            ty: BufType::VIDEO_CAPTURE,
+            index: 0,
+            plane: 0,
+            flags: 0x80002, // O_RDWR | O_CLOEXEC
+            fd: -1,
+            reserved: [0; 11],
+        };
+        for ok_flags in [0x0, 0x1, 0x2, 0x80000, 0x80001, 0x80002] {
+            let mut ok = valid;
+            ok.flags = ok_flags;
+            assert_eq!(validate_expbuf_args(&ok), Ok(()));
+        }
+
+        let mut bad_plane = valid;
+        bad_plane.plane = 1;
+        assert_eq!(
+            validate_expbuf_args(&bad_plane),
+            Err(V4l2Error::InvalidArgument)
+        );
+
+        for invalid_flags in [0x3, 0x80003, 0x4, u32::MAX] {
+            let mut bad_flags = valid;
+            bad_flags.flags = invalid_flags;
+            assert_eq!(
+                validate_expbuf_args(&bad_flags),
+                Err(V4l2Error::InvalidArgument)
+            );
+        }
+
+        let mut bad_ty = valid;
+        bad_ty.ty = BufType::VIDEO_OUTPUT;
+        assert_eq!(
+            validate_expbuf_args(&bad_ty),
+            Err(V4l2Error::InvalidArgument)
         );
     }
 }

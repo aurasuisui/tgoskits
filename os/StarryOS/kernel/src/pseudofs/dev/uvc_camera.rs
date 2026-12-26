@@ -14,7 +14,7 @@ use crab_usb::{
 };
 use media_uvc::{IsoPending, UvcDevice, UvcHandle, UvcRuntime, UvcWorker};
 
-use super::video_allocator::VirtualAllocator;
+use super::video_allocator::ContiguousVideoAllocator;
 use crate::{
     StarryError, StarryResult,
     pseudofs::usbfs::{self, SubmittedTransferInner, UsbDeviceHandle, UsbDeviceSnapshotInfo},
@@ -204,7 +204,7 @@ fn control_setup_to_brequest(setup: &ControlSetup) -> u8 {
 
 // ── Camera driver creation ───────────────────────────────────────────
 
-pub type CameraDriver = UvcDevice<StarryUvcHandle, VirtualAllocator>;
+pub type CameraDriver = UvcDevice<StarryUvcHandle, ContiguousVideoAllocator>;
 
 struct StarryUvcRuntime;
 
@@ -270,7 +270,7 @@ pub fn create_camera_driver(snap: &UsbDeviceSnapshotInfo) -> StarryResult<Camera
     let bus_info = format!("usb-{:03}-{:03}", snap.bus_num, snap.device_num);
     UvcDevice::new(
         handle,
-        VirtualAllocator::new(),
+        ContiguousVideoAllocator::new(),
         Arc::new(StarryUvcRuntime),
         ax_runtime::hal::time::monotonic_time_nanos,
         &snap.descriptor_blob,

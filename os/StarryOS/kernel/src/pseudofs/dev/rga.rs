@@ -15,7 +15,7 @@ use core::{any::Any, ffi::c_int};
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use rockchip_rga::{
-    RgaVersion, RockchipRga,
+    RgaHardwareVersion, RgaVersion, RockchipRga,
     backend::RgaStatus,
     librga_abi,
     operation::{ImageDesc, RgaOperation},
@@ -25,7 +25,7 @@ use crate::{
     StarryError, StarryResult,
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat,
-        dmabuf::{DmaBufFile, resolve_contiguous_dmabuf},
+        dmabuf::{ContiguousDmaBuf, resolve_any_contiguous_dmabuf},
     },
     mm::{VmMutPtr, VmPtr},
     pseudofs::DeviceOps,
@@ -40,6 +40,8 @@ const RGA_BUFFER_POOL_SIZE_MAX: u32 = 40;
 /// (`RGA_TASK_NUM_MAX` in the RGA3 UAPI).
 const RGA_TASK_NUM_MAX: u32 = 256;
 
+type BufferRetainer = Arc<dyn Any + Send + Sync>;
+
 /// A buffer imported via `RGA_IOC_IMPORT_BUFFER`. Stores the physical address, the byte
 /// length (for bounds-checking planes before an MMU-off DMA), and, when imported from a
 /// dma-buf fd, keeps the backing allocation alive until release.
@@ -48,9 +50,20 @@ struct ImportedBuf {
     /// Byte length of the imported buffer. `u64::MAX` for a raw `RGA_PHYSICAL_ADDRESS` import
     /// (CAP_SYS_RAWIO): unbounded, the privileged caller owns the range.
     len: u64,
-    /// `Some` when imported from a dma-buf fd (RGA_DMA_BUFFER); `None` when imported as a
-    /// raw physical address (RGA_PHYSICAL_ADDRESS — caller guarantees lifetime).
-    obj: Option<Arc<DmaBufFile>>,
+    /// `Some` when imported from any shareable contiguous dma-buf fd (`DmaBufFile`,
+    /// `VdpuFrame`, exported NPU GEM, or V4L2 DMA-BUF); `None` for raw physical imports.
+    /// Holding this retainer keeps the exporter's DMA pages alive across in-flight blits.
+    retainer: Option<BufferRetainer>,
+}
+
+impl ImportedBuf {
+    fn from_dmabuf(obj: &dyn ContiguousDmaBuf) -> Self {
+        Self {
+            phys_addr: obj.dma_phys_base() as u64,
+            len: obj.dma_size() as u64,
+            retainer: Some(obj.dma_retainer()),
+        }
+    }
 }
 
 /// `/dev/rga` device node. Shared across every open, so it holds **no** per-open state:
@@ -162,14 +175,16 @@ impl RgaFile {
     }
 
     /// Resolve a buffer address, returning the phys addr, its byte length (for bounds checks),
-    /// and (for dma-buf-backed buffers) the `Arc<DmaBufFile>` that must stay alive for the
-    /// operation's duration. The shared `/dev/dma_heap` allocator is DMA-coherent, so no cache
-    /// maintenance is required.
+    /// and (for dma-buf-backed buffers) the backing retainer that must stay alive for the
+    /// operation's duration. Cacheable exporters (`VdpuFrame`, exported NPU GEM, V4L2 DMA-BUF)
+    /// are supported alongside coherent `/dev/dma_heap` buffers; CPU producers/consumers follow
+    /// the Linux `DMA_BUF_IOCTL_SYNC` / `RKNPU_MEM_SYNC` ownership contract while device-to-device
+    /// DMA (`VDPU383/UVC -> RGA2 -> NPU`) operates directly in DRAM without extra CPU flushes.
     fn resolve_buf(
         &self,
         raw: u64,
         handle_flag: bool,
-    ) -> StarryResult<(u64, u64, Option<Arc<DmaBufFile>>)> {
+    ) -> StarryResult<(u64, u64, Option<BufferRetainer>)> {
         if raw == 0 {
             return Ok((0, 0, None));
         }
@@ -177,17 +192,16 @@ impl RgaFile {
             let handle = raw as u32;
             let table = self.handle_table.lock();
             let entry = table.get(&handle).ok_or(StarryError::BadFileDescriptor)?;
-            // Clone the Arc so the dma-buf stays alive across submit+poll even if a concurrent
-            // RELEASE_BUFFER removes the table entry mid-op. RGA_PHYSICAL_ADDRESS entries carry
-            // None — the caller owns coherency for raw phys imports.
-            Ok((entry.phys_addr, entry.len, entry.obj.clone()))
+            // Clone the retainer so the dma-buf stays alive across submit+poll even if a concurrent
+            // RELEASE_BUFFER removes the table entry mid-op.
+            Ok((entry.phys_addr, entry.len, entry.retainer.clone()))
         } else {
-            // Legacy path: raw value is a dma-buf fd.
+            // Legacy path: raw value is any shareable contiguous dma-buf fd.
             let obj =
-                resolve_contiguous_dmabuf(raw as c_int).ok_or(StarryError::BadFileDescriptor)?;
-            let phys = obj.phys_base() as u64;
-            let len = obj.size() as u64;
-            Ok((phys, len, Some(obj)))
+                resolve_any_contiguous_dmabuf(raw as c_int).ok_or(StarryError::BadFileDescriptor)?;
+            let phys = obj.dma_phys_base() as u64;
+            let len = obj.dma_size() as u64;
+            Ok((phys, len, Some(obj.dma_retainer())))
         }
     }
 
@@ -259,29 +273,14 @@ impl RgaFile {
             return Err(StarryError::NoSuchDevice);
         }
 
-        // The RK3588 DTB exposes three RGA cores as separate devices (rga3_core0 @ fdb60000,
-        // rga3_core1 @ fdb70000, rga2_core0 @ fdb80000). Only the RGA2 backend is implemented
-        // (RGA3 is an Unsupported skeleton). Acquire the device that owns the RGA2 core -- NOT
-        // blindly devs[0], which is an RGA3 core on this board with no RGA2 core.
-        //
-        // Serialise with any concurrent blit: another `BLIT_SYNC` may already hold the single
-        // RGA2 device, so "busy" must not be mistaken for "absent". The old `try_lock().ok()`
-        // dropped a busy device and fell through to NoSuchDevice, so a normal concurrent submit
-        // saw ENODEV — as if the hardware were gone — for transient contention. We `try_lock()`
-        // first for the fast uncontended path (and to skip idle RGA3 skeletons without
-        // blocking), then fall back to the blocking `lock()` to wait our turn on a busy device.
-        // NoSuchDevice is therefore reported only when no RGA2 core exists at all, never for a
-        // busy-but-present one. (A future non-blocking submit path should return EBUSY instead.)
+        // Prefer an idle RGA2 core first (RK3576 has two RGA2-Pro cores at 0x27920000 and
+        // 0x27930000 so concurrent streams can execute in parallel); only if every RGA2 core is
+        // currently busy do we fall back to blocking `lock()` on the first RGA2 device.
+        // Skip RGA3 skeletons on RK3588 without mistaking a busy RGA2 core for ENODEV.
         let mut guard = 'acquire: {
             for d in devs.iter() {
-                let guard = match d.try_lock() {
-                    Ok(g) => g,
-                    // Busy (or transiently unavailable): wait our turn on it, serialising
-                    // concurrent blits on the RGA2 device instead of reporting it absent.
-                    Err(_) => match d.lock() {
-                        Ok(g) => g,
-                        Err(_) => continue, // device released — not the one we want
-                    },
+                let Ok(guard) = d.try_lock() else {
+                    continue;
                 };
                 if guard
                     .cores()
@@ -290,7 +289,19 @@ impl RgaFile {
                 {
                     break 'acquire guard;
                 }
-                // Not the RGA2 device — release and keep looking.
+                drop(guard);
+            }
+            for d in devs.iter() {
+                let Ok(guard) = d.lock() else {
+                    continue;
+                };
+                if guard
+                    .cores()
+                    .iter()
+                    .any(|c| c.config().version == RgaVersion::Rga2)
+                {
+                    break 'acquire guard;
+                }
                 drop(guard);
             }
             return Err(StarryError::NoSuchDevice);
@@ -437,13 +448,9 @@ impl RgaFile {
 
             let entry = match ext.r#type {
                 librga_abi::RGA_DMA_BUFFER => {
-                    let obj = resolve_contiguous_dmabuf(ext.memory as c_int)
+                    let obj = resolve_any_contiguous_dmabuf(ext.memory as c_int)
                         .ok_or(StarryError::BadFileDescriptor)?;
-                    ImportedBuf {
-                        phys_addr: obj.phys_base() as u64,
-                        len: obj.size() as u64,
-                        obj: Some(obj),
-                    }
+                    ImportedBuf::from_dmabuf(obj.as_ref())
                 }
                 librga_abi::RGA_PHYSICAL_ADDRESS => {
                     // A raw physical address bypasses all buffer bookkeeping: the RGA DMA
@@ -451,9 +458,7 @@ impl RgaFile {
                     // — kernel memory, another process's pages, anything. Gate it behind
                     // CAP_SYS_RAWIO (the capability Linux requires for /dev/mem-class raw I/O)
                     // so only privileged callers can use it; unprivileged code must import a
-                    // dma-buf fd, whose physical range the kernel owns and can bound. The clean
-                    // long-term fix is the dma-buf unification (see the follow-up design) which
-                    // lets every buffer arrive as an fd and removes this path entirely.
+                    // dma-buf fd, whose physical range the kernel owns and can bound.
                     if !current.as_thread().cred().has_cap_sys_rawio() {
                         warn!(
                             "RGA_IOC_IMPORT_BUFFER: RGA_PHYSICAL_ADDRESS requires CAP_SYS_RAWIO; \
@@ -464,7 +469,7 @@ impl RgaFile {
                     ImportedBuf {
                         phys_addr: ext.memory,
                         len: u64::MAX,
-                        obj: None,
+                        retainer: None,
                     }
                 }
                 _ => return Err(StarryError::Unsupported),
@@ -538,24 +543,28 @@ impl RgaFile {
         Ok(0)
     }
 
-    /// `RGA_IOC_GET_HW_VERSION` — librga enumerates scheduler cores and classifies each by
-    /// (major, minor, revision). The RK3588 RGA2 core's key is (3, 2, 0x63318) — librga's
-    /// `rga_get_info()` maps exactly this to `RGA_2_ENHANCE` and grants YUYV_422 input + the
-    /// CSC features (`im2d_impl.cpp`). Reporting revision 0 hit librga's `default:` branch
-    /// (TRY_TO_COMPATIBLE) and aborted with "rga2 get info failed", rejecting every op.
+    /// `RGA_IOC_GET_HW_VERSION` — report probed RGA2 core versions captured at boot
+    /// (e.g. RK3588 `3.2.63318` or RK3576 dual RGA2-Pro `3.e.19357`). Reading the
+    /// immutable probe-time cache avoids contending with in-flight `BLIT_SYNC`
+    /// execution locks and never skips busy cores. Falls back to the RK3588
+    /// `RGA_2_ENHANCE` descriptor `(3, 2, 0x63318)` when no hardware core is probed
+    /// (e.g. QEMU lifecycle tests).
     fn handle_get_hw_version(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
-        let mut v0 = librga_abi::RgaVersionT {
-            major: 3,
-            minor: 2,
-            revision: 0x63318,
-            string: [0; 16],
-        };
-        v0.string[..8].copy_from_slice(b"3.2.0e63");
-        let mut hw = librga_abi::RgaHwVersions {
-            size: 1,
-            ..Default::default()
-        };
-        hw.version[0] = v0;
+        let cached = ax_driver::rga::probed_rga2_versions();
+        let hw = resolve_hw_versions(&cached, || {
+            let mut probed = Vec::new();
+            for dev in rdrive::get_list::<RockchipRga>() {
+                let Ok(guard) = dev.lock() else {
+                    continue;
+                };
+                for core in guard.cores() {
+                    if core.config().version == RgaVersion::Rga2 {
+                        probed.push(core.version());
+                    }
+                }
+            }
+            probed
+        });
         (arg as *mut librga_abi::RgaHwVersions).vm_write(current, hw)?;
         Ok(0)
     }
@@ -756,4 +765,163 @@ impl Pollable for RgaFile {
         _events: IoEvents,
     ) {
     }
+}
+
+fn format_rga2_hw_version(v: RgaHardwareVersion) -> librga_abi::RgaVersionT {
+    let major = u32::from(v.major & 0x0f);
+    let minor = u32::from(v.minor & 0x0f);
+    let revision = v.raw & 0x000f_ffff;
+    let formatted = alloc::format!("{major}.{minor:x}.{revision:05x}");
+    let mut string = [0u8; 16];
+    let copy_len = formatted.len().min(string.len() - 1);
+    string[..copy_len].copy_from_slice(&formatted.as_bytes()[..copy_len]);
+    librga_abi::RgaVersionT {
+        major,
+        minor,
+        revision,
+        string,
+    }
+}
+
+fn build_hw_versions(probed: &[RgaHardwareVersion]) -> librga_abi::RgaHwVersions {
+    let mut hw = librga_abi::RgaHwVersions::default();
+    let mut count = 0usize;
+    for &ver in probed {
+        if ver.raw == 0 || count >= hw.version.len() {
+            continue;
+        }
+        hw.version[count] = format_rga2_hw_version(ver);
+        count += 1;
+    }
+    if count == 0 {
+        let mut fallback = librga_abi::RgaVersionT {
+            major: 3,
+            minor: 2,
+            revision: 0x63318,
+            string: [0; 16],
+        };
+        fallback.string[..8].copy_from_slice(b"3.2.0e63");
+        hw.version[0] = fallback;
+        hw.size = 1;
+    } else {
+        hw.size = count as u32;
+    }
+    hw
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::file::dmabuf::{DmaCacheSync, DmaCoherencyKind};
+
+    struct MockDmaBuf {
+        phys: usize,
+        size: usize,
+        coherency: DmaCoherencyKind,
+        dropped: Arc<AtomicBool>,
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl ContiguousDmaBuf for MockDmaBuf {
+        fn dma_phys_base(&self) -> usize {
+            self.phys
+        }
+        fn dma_size(&self) -> usize {
+            self.size
+        }
+        fn dma_cpu_base(&self) -> Option<usize> {
+            Some(0xffff_0000_0000 + self.phys)
+        }
+        fn dma_coherency(&self) -> DmaCoherencyKind {
+            self.coherency
+        }
+        fn dma_sync_ops(&self) -> Option<Arc<dyn DmaCacheSync>> {
+            None
+        }
+        fn dma_retainer(&self) -> Arc<dyn Any + Send + Sync> {
+            Arc::new(DropFlag(self.dropped.clone()))
+        }
+    }
+
+    #[test]
+    fn imported_buf_accepts_cached_and_coherent_dmabufs_and_pins_retainer() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mock = MockDmaBuf {
+            phys: 0x4000_0000,
+            size: 1920 * 1080 * 3 / 2,
+            coherency: DmaCoherencyKind::Cached,
+            dropped: dropped.clone(),
+        };
+        let entry = ImportedBuf::from_dmabuf(&mock);
+        assert_eq!(entry.phys_addr, 0x4000_0000);
+        assert_eq!(entry.len, (1920 * 1080 * 3 / 2) as u64);
+        assert!(entry.retainer.is_some());
+
+        // Simulate cloning the retainer for an in-flight blit while the handle table drops.
+        let in_flight = entry.retainer.clone();
+        drop(entry);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "retainer must keep backing alive while blit is in flight"
+        );
+        drop(in_flight);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn build_hw_versions_reports_probed_rk3576_dual_rga2_and_qemu_fallback() {
+        // QEMU / empty probe fallback preserves RK3588 RGA_2_ENHANCE descriptor.
+        let qemu = build_hw_versions(&[]);
+        assert_eq!(qemu.size, 1);
+        assert_eq!(qemu.version[0].major, 3);
+        assert_eq!(qemu.version[0].minor, 2);
+        assert_eq!(qemu.version[0].revision, 0x63318);
+
+        // RK3576 dual RGA2-Pro cores (`3.e.19357`).
+        let rk3576_raw = 0x03e1_9357;
+        let core_ver = RgaHardwareVersion {
+            raw: rk3576_raw,
+            major: ((rk3576_raw >> 24) & 0xff) as u8,
+            minor: ((rk3576_raw >> 20) & 0x0f) as u8,
+        };
+        let hw = build_hw_versions(&[core_ver, core_ver]);
+        assert_eq!(hw.size, 2);
+        for slot in &hw.version[..2] {
+            assert_eq!(slot.major, 3);
+            assert_eq!(slot.minor, 0xe);
+            assert_eq!(slot.revision, 0x19357);
+            assert_eq!(&slot.string[..9], b"3.e.19357");
+            assert_eq!(slot.string[9], 0);
+        }
+
+        // Probe-time cache returns both RK3576 cores without ever acquiring device locks.
+        let cached_hw = resolve_hw_versions(&[core_ver, core_ver], || {
+            panic!("cached probe versions must not contend on RockchipRga device locks")
+        });
+        assert_eq!(cached_hw.size, 2);
+        assert_eq!(cached_hw.version[0].revision, 0x19357);
+        assert_eq!(cached_hw.version[1].revision, 0x19357);
+    }
+}
+
+/// Prefer immutable probe-time RGA2 version descriptors so busy `BLIT_SYNC`
+/// cores can never be skipped or misreported; only query `fallback` if no
+/// probe cache entries were recorded.
+fn resolve_hw_versions(
+    cached: &[RgaHardwareVersion],
+    fallback: impl FnOnce() -> Vec<RgaHardwareVersion>,
+) -> librga_abi::RgaHwVersions {
+    if !cached.is_empty() {
+        return build_hw_versions(cached);
+    }
+    let probed = fallback();
+    build_hw_versions(&probed)
 }

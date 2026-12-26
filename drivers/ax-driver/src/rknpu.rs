@@ -18,9 +18,9 @@ use rdrive::{
     register::ProbeFdt,
 };
 pub use rockchip_npu::{
-    CoreCompletionWaiter, GemBufferInfo, GemCachePolicy, GemOwner, RKNPU_CORE_AUTO_MASK,
-    RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RKNPU_JOB_NONBLOCK, RKNPU_MAX_CORES,
-    RknpuAction, RknpuTask, SubmitDeadline,
+    CoreCompletionWaiter, GemBufferInfo, GemCachePolicy, GemOwner, ImportedSyncOps,
+    RKNPU_CORE_AUTO_MASK, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK, RKNPU_JOB_NONBLOCK,
+    RKNPU_MAX_CORES, RKNPU_MEM_CACHEABLE, RknpuAction, RknpuTask, SubmitDeadline,
     ioctrl::{RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit},
 };
 use rockchip_npu::{
@@ -201,6 +201,29 @@ pub enum Error {
     NoMemory,
     #[error("Rockchip NPU operation is not supported by this device")]
     NotSupported,
+}
+
+/// Bitmask flags reported in [`OppSnapshot::flags`].
+/// Hardware registers were read directly to construct this snapshot.
+pub const OPP_FLAG_LIVE_HW: u32 = 1 << 0;
+/// Power transitions are paused after a regulator/clock fault until a validated restart.
+pub const OPP_FLAG_SUSPENDED: u32 = 1 << 1;
+/// The NPU device is fault-quarantined; hardware rail access is disabled.
+pub const OPP_FLAG_QUARANTINED: u32 = 1 << 2;
+/// The background OPP governor worker is currently registered and active.
+pub const OPP_FLAG_GOVERNOR_ACTIVE: u32 = 1 << 3;
+
+/// Atomic operating-point snapshot combining frequency, voltage, SRAM read
+/// margin, ceiling, transition generation, and state flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OppSnapshot {
+    pub hz: u32,
+    pub uv: u32,
+    pub read_margin: u32,
+    pub max_hz: u32,
+    /// Publication generation (wrapping). Repeated reads can share a value.
+    pub seq: u64,
+    pub flags: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -724,6 +747,13 @@ impl RknpuRuntime {
     fn telemetry_snapshot(&self) -> TelemetrySnapshot {
         self.telemetry
             .snapshot(self.device_state() == DeviceState::Quarantined)
+    }
+
+    #[cfg(any(target_arch = "aarch64", test))]
+    fn cached_opp_snapshot(&self) -> Option<OppSnapshot> {
+        self.meter
+            .as_ref()
+            .and_then(|meter| meter.cached_opp_snapshot())
     }
 
     fn normalize_requested_mask(&self, requested_mask: u32) -> Result<u32, Error> {
@@ -1544,6 +1574,42 @@ pub fn telemetry_snapshot() -> Option<TelemetrySnapshot> {
         .map(|runtime| runtime.telemetry_snapshot())
 }
 
+/// Returns the last published operating point without I2C or SCMI access.
+/// Runtime lookup and the activity snapshot take short locks. Unlike the live
+/// ioctl, this path does not serialize a new hardware read with transitions.
+pub fn cached_opp_snapshot() -> Option<OppSnapshot> {
+    #[cfg(any(target_arch = "aarch64", test))]
+    {
+        get_runtime()
+            .ok()
+            .and_then(|runtime| runtime.cached_opp_snapshot())
+    }
+    #[cfg(not(any(target_arch = "aarch64", test)))]
+    {
+        None
+    }
+}
+
+/// Reads the live `(hz, uv, read_margin)` operating point in one serialized
+/// hardware readback. Callers must serialize against power-control transitions
+/// (e.g., `POWER_CONTROL`) to prevent tearing against concurrent governor polls.
+pub fn opp_snapshot() -> Result<OppSnapshot, Error> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _runtime = get_runtime()?;
+        rdrive::get_one::<rock4d::Power>()
+            .ok_or(Error::NotSupported)?
+            .lock()
+            .map_err(|_| Error::NotFound)?
+            .snapshot()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _runtime = get_runtime()?;
+        Err(Error::NotSupported)
+    }
+}
+
 pub fn obj_addr_and_size(handle: u32) -> Result<(usize, usize), Error> {
     with_gem(|gem| gem.get_obj_addr_and_size(handle).ok_or(Error::NotFound))
 }
@@ -1557,6 +1623,17 @@ pub fn buffer_info(handle: u32) -> Result<GemBufferInfo, Error> {
 /// mapping can outlive a `MemDestroy` without dangling.
 pub fn buffer_retainer(handle: u32) -> Result<Arc<dyn Any + Send + Sync>, Error> {
     with_gem(|gem| gem.buffer_retainer(handle).ok_or(Error::NotFound))
+}
+
+/// Returns cache-maintenance hooks for `handle` if its backing memory is
+/// cacheable, or `None` when backed by a DMA-coherent import.
+pub fn buffer_sync_ops(handle: u32) -> Result<Option<Arc<dyn ImportedSyncOps>>, Error> {
+    with_gem(|gem| {
+        if gem.get_buffer_info(handle).is_none() {
+            return Err(Error::NotFound);
+        }
+        Ok(gem.buffer_sync_ops(handle))
+    })
 }
 
 pub fn submit(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> Result<(), Error> {
@@ -1668,12 +1745,18 @@ pub fn submit_layout(requested_mask: u32) -> Result<(u32, usize), Error> {
 }
 
 pub fn mem_create(owner: &GemOwner, args: &mut RknpuMemCreate) -> Result<(), Error> {
-    with_gem(|gem| {
-        gem.create(owner, args).map_err(|error| match error {
-            RknpuError::OutOfMemory => Error::NoMemory,
-            _ => Error::InvalidData,
-        })
-    })
+    let init_sync = with_gem(|gem| {
+        gem.create_and_prepare_init_sync(owner, args)
+            .map_err(|error| match error {
+                RknpuError::OutOfMemory => Error::NoMemory,
+                _ => Error::InvalidData,
+            })
+    })?;
+    // Clean the initial zero-fill outside `runtime.gem` lock so a later dirty
+    // cache eviction cannot overwrite DMA writes into a PRIME-exported buffer,
+    // without holding the GEM spinlock across cache maintenance.
+    init_sync.execute();
+    Ok(())
 }
 
 /// Import an externally-owned, physically-contiguous buffer (resolved from a
@@ -1687,7 +1770,21 @@ pub fn mem_import(
     flags: u32,
     retainer: Arc<dyn Any + Send + Sync>,
 ) -> Result<u32, Error> {
-    with_gem(|gem| Ok(gem.import(dma_addr, obj_addr, size, flags, retainer)))
+    mem_import_with_sync(dma_addr, obj_addr, size, flags, retainer, None)
+}
+
+/// Import an externally-owned, physically-contiguous buffer with optional
+/// cache-maintenance hooks for cacheable exporters (`VdpuFrame`, exported NPU
+/// GEM, or cached V4L2 buffers).
+pub fn mem_import_with_sync(
+    dma_addr: u64,
+    obj_addr: usize,
+    size: usize,
+    flags: u32,
+    retainer: Arc<dyn Any + Send + Sync>,
+    sync_ops: Option<Arc<dyn ImportedSyncOps>>,
+) -> Result<u32, Error> {
+    with_gem(|gem| Ok(gem.import_with_sync(dma_addr, obj_addr, size, flags, retainer, sync_ops)))
 }
 
 pub fn mem_sync(args: &mut RknpuMemSync) -> Result<(), Error> {

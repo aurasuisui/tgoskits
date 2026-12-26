@@ -1,24 +1,27 @@
-//! Cacheable, page-exclusive VDPU output. Keep this type separate from
-//! DmaBufFile so coherent-only PRIME, RGA and JPEG imports cannot accept it.
+//! Cacheable, page-exclusive VDPU output exposed through the cache-aware
+//! [`ContiguousDmaBuf`] interface so RGA2 and NPU PRIME imports execute proper
+//! cache maintenance while coherent-only legacy importers (`resolve_contiguous_dmabuf`)
+//! continue rejecting it.
 
 use alloc::{borrow::Cow, sync::Arc};
+use core::any::Any;
 
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange};
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 use dma_api::{ContiguousArray, DmaDirection};
 use linux_raw_sys::general::O_RDWR;
 
-use super::{DMA_BUF_MASK, FileLike, Kstat, dma_buf_seek, dma32_device};
+use super::{
+    ContiguousArraySync, ContiguousDmaBuf, DMA_BUF_IOCTL_SYNC, DMA_BUF_MASK, DMA_BUF_SET_NAME_A,
+    DMA_BUF_SET_NAME_B, DmaBufName, DmaCacheSync, DmaCoherencyKind, FileLike, Kstat, dma_buf_seek,
+    dma32_device, validate_and_sync_dmabuf,
+};
 use crate::{StarryError, StarryResult, mm::UserConstPtr, pseudofs::DeviceMmap, task::UserTaskRef};
-
-const DMA_BUF_IOCTL_SYNC: u32 = 0x4008_6200;
-const READ: u64 = 1;
-const WRITE: u64 = 2;
-const END: u64 = 4;
 
 /// Contiguous DMA32 pages with normal cacheable kernel and userspace mappings.
 /// Each mmap pins the allocation independently of the fd and queued VDPU jobs.
 pub(crate) struct VdpuFrame {
+    name: DmaBufName,
     pages: Arc<ContiguousArray<u8>>,
 }
 
@@ -39,6 +42,7 @@ impl VdpuFrame {
         // overwrite pixels produced by the first DMA on a recycled page.
         pages.prepare_for_device(0..size);
         Ok(Self {
+            name: DmaBufName::new(),
             pages: Arc::new(pages),
         })
     }
@@ -54,17 +58,34 @@ impl VdpuFrame {
     // waits for decode completion and keeps the frame until END. No cache
     // lines are shared with other allocations, including the padded tail.
     pub(super) fn sync(&self, flags: u64) -> StarryResult<()> {
-        if flags & !(READ | WRITE | END) != 0 || flags & (READ | WRITE) == 0 {
-            return Err(StarryError::InvalidInput);
-        }
-        if flags & END == 0 {
-            self.pages.complete_for_cpu(0..self.pages.len());
-        } else if flags & WRITE != 0 {
-            self.pages.prepare_for_device(0..self.pages.len());
-        }
-        // A read-only consumer cannot dirty lines. Invalidate on the next
-        // START after the device writes again, avoiding a second full walk.
-        Ok(())
+        let sync_ops = ContiguousArraySync(self.pages.clone());
+        validate_and_sync_dmabuf(flags, self.pages.len(), Some(&sync_ops))
+    }
+}
+
+impl ContiguousDmaBuf for VdpuFrame {
+    fn dma_phys_base(&self) -> usize {
+        self.pages.dma_addr().as_u64() as usize
+    }
+
+    fn dma_size(&self) -> usize {
+        self.pages.len()
+    }
+
+    fn dma_cpu_base(&self) -> Option<usize> {
+        Some(self.pages.as_ptr().as_ptr() as usize)
+    }
+
+    fn dma_coherency(&self) -> DmaCoherencyKind {
+        DmaCoherencyKind::Cached
+    }
+
+    fn dma_sync_ops(&self) -> Option<Arc<dyn DmaCacheSync>> {
+        Some(Arc::new(ContiguousArraySync(self.pages.clone())))
+    }
+
+    fn dma_retainer(&self) -> Arc<dyn Any + Send + Sync> {
+        self.pages.clone()
     }
 }
 
@@ -110,10 +131,13 @@ impl FileLike for VdpuFrame {
     }
 
     fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
-        if cmd != DMA_BUF_IOCTL_SYNC {
-            return Err(StarryError::NotATty);
+        match cmd {
+            DMA_BUF_IOCTL_SYNC => {
+                self.sync(UserConstPtr::<u64>::from(arg).read(current)?)?;
+                Ok(0)
+            }
+            DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => self.name.set(current, arg),
+            _ => Err(StarryError::NotATty),
         }
-        self.sync(UserConstPtr::<u64>::from(arg).read(current)?)?;
-        Ok(0)
     }
 }

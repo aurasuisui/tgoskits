@@ -104,6 +104,21 @@ const CLK_RKVDEC_HEVC_CA: ClkId = ClkId::new(326);
 const CLK_RKVDEC_CORE: ClkId = ClkId::new(327);
 const ACLK_RKVDEC_ROOT_BAK: ClkId = ClkId::new(553);
 
+// RGA2E Core 0 (rga@27920000 / iommu@27920f00) & Core 1 (rga@27930000 / iommu@27930f00)
+// ROCK 4D BSP bindings (offset +7 vs mainline `rockchip,rk3576-cru.h`);
+// gate bits match upstream `drivers/clk/rockchip/clk-rk3576.c` CLKGATE_CON(49/50).
+const HCLK_RGA2E_0: ClkId = ClkId::new(342);
+const ACLK_RGA2E_0: ClkId = ClkId::new(343);
+const CLK_CORE_RGA2E_0: ClkId = ClkId::new(344);
+const HCLK_RGA2E_1: ClkId = ClkId::new(350);
+const ACLK_RGA2E_1: ClkId = ClkId::new(351);
+const CLK_CORE_RGA2E_1: ClkId = ClkId::new(352);
+
+const VPU_GATE_INDEX_0: u32 = 49;
+const VPU_GATE_INDEX_1: u32 = 50;
+const ACLK_VPU_ROOT_GATE: (u32, u32) = (VPU_GATE_INDEX_0, 1 << 0);
+const HCLK_VPU_ROOT_GATE: (u32, u32) = (VPU_GATE_INDEX_0, 1 << 2);
+
 const RKVDEC_GATE_INDEX: u32 = 45;
 const HCLK_RKVDEC_ROOT_GATE: (u32, u32) = (RKVDEC_GATE_INDEX, 1 << 0);
 const ACLK_RKVDEC_ROOT_GATE: (u32, u32) = (RKVDEC_GATE_INDEX, 1 << 1);
@@ -234,6 +249,14 @@ impl Cru {
             HCLK_RKVDEC => Some((RKVDEC_GATE_INDEX, 1 << 3)),
             CLK_RKVDEC_HEVC_CA => Some((RKVDEC_GATE_INDEX, 1 << 8)),
             CLK_RKVDEC_CORE => Some((RKVDEC_GATE_INDEX, 1 << 9)),
+
+            // RGA2E Core 0 & Core 1 (RK3576_CLKGATE_CON(49/50))
+            HCLK_RGA2E_0 => Some((VPU_GATE_INDEX_0, 1 << 13)),
+            ACLK_RGA2E_0 => Some((VPU_GATE_INDEX_0, 1 << 14)),
+            CLK_CORE_RGA2E_0 => Some((VPU_GATE_INDEX_0, 1 << 15)),
+            HCLK_RGA2E_1 => Some((VPU_GATE_INDEX_1, 1 << 5)),
+            ACLK_RGA2E_1 => Some((VPU_GATE_INDEX_1, 1 << 6)),
+            CLK_CORE_RGA2E_1 => Some((VPU_GATE_INDEX_1, 1 << 7)),
             _ => None,
         }
     }
@@ -243,7 +266,7 @@ impl Cru {
             return Ok(());
         }
         let (index, mask) = Self::gate(id).ok_or_else(|| ClockError::unsupported(id))?;
-        // The NPU, SDGMAC, and RKVDEC blocks use shared parent clocks. Leave them on
+        // The NPU, SDGMAC, RKVDEC, and VPU/RGA2E blocks use shared parent clocks. Leave them on
         // when an individual child gate is disabled so sibling consumers keep running.
         let parent = match id {
             ACLK_RKNN0 | ACLK_RKNN1 | ACLK_RKNN_CBUF => Some(RKNN_DSU0_GATE),
@@ -255,6 +278,8 @@ impl Cru {
             CLK_GMAC1_PTP_REF => Some(CLK_GMAC1_PTP_REF_SRC_GATE),
             HCLK_RKVDEC => Some(HCLK_RKVDEC_ROOT_GATE),
             CLK_RKVDEC_CORE => Some(ACLK_RKVDEC_ROOT_GATE),
+            HCLK_RGA2E_0 | HCLK_RGA2E_1 => Some(HCLK_VPU_ROOT_GATE),
+            ACLK_RGA2E_0 | ACLK_RGA2E_1 => Some(ACLK_VPU_ROOT_GATE),
             _ => None,
         };
         if let Some((parent_index, parent_mask)) = parent {
@@ -698,5 +723,82 @@ mod tests {
         assert_eq!(regs[hevc_sel], (((0x3 << 5) | 0x1f) << 16) | (1 << 5));
         regs[hevc_sel] &= 0xffff;
         assert_eq!(cru.clk_get_rate(CLK_RKVDEC_HEVC_CA).unwrap(), 1_000_000_000);
+    }
+
+    #[test]
+    fn rga2e_dual_core_clocks_enable_gates_and_vpu_roots() {
+        let mut regs = vec![0_u32; 0x5_0000 / 4];
+        let gate49_idx = clkgate_con(VPU_GATE_INDEX_0) as usize / 4;
+        let gate50_idx = clkgate_con(VPU_GATE_INDEX_1) as usize / 4;
+        regs[gate49_idx] = 0xffff;
+        regs[gate50_idx] = 0xffff;
+        let base = core::ptr::NonNull::new(regs.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+
+        let apply_hi16_clear = |word: &mut u32, prev: u32| {
+            let mask = (*word >> 16) & 0xffff;
+            let val = *word & 0xffff;
+            *word = (prev & !mask) | (val & mask);
+        };
+
+        // Core 0: HCLK_RGA2E_0 (bit 13 + parent bit 2), ACLK_RGA2E_0 (bit 14 + parent bit 0),
+        // CLK_CORE_RGA2E_0 (bit 15).
+        assert!(!cru.clk_is_enabled(HCLK_RGA2E_0).unwrap());
+        assert!(!cru.clk_is_enabled(ACLK_RGA2E_0).unwrap());
+        assert!(!cru.clk_is_enabled(CLK_CORE_RGA2E_0).unwrap());
+
+        let mut g49 = regs[gate49_idx];
+        cru.clk_enable(HCLK_RGA2E_0).unwrap();
+        // write_mask ran for parent (bit 2) then child (bit 13); verify child bit cleared.
+        assert_eq!(regs[gate49_idx], ((1 << 13) << 16));
+        apply_hi16_clear(&mut regs[gate49_idx], g49 & !(1 << 2));
+        g49 = regs[gate49_idx];
+        assert!(cru.clk_is_enabled(HCLK_RGA2E_0).unwrap());
+
+        cru.clk_enable(ACLK_RGA2E_0).unwrap();
+        assert_eq!(regs[gate49_idx], ((1 << 14) << 16));
+        apply_hi16_clear(&mut regs[gate49_idx], g49 & !(1 << 0));
+        g49 = regs[gate49_idx];
+        assert!(cru.clk_is_enabled(ACLK_RGA2E_0).unwrap());
+
+        cru.clk_enable(CLK_CORE_RGA2E_0).unwrap();
+        assert_eq!(regs[gate49_idx], ((1 << 15) << 16));
+        apply_hi16_clear(&mut regs[gate49_idx], g49);
+        assert!(cru.clk_is_enabled(CLK_CORE_RGA2E_0).unwrap());
+
+        // Core 1: HCLK_RGA2E_1 (CON50 bit 5 + CON49 parent bit 2), ACLK_RGA2E_1 (CON50 bit 6 +
+        // CON49 parent bit 0), CLK_CORE_RGA2E_1 (CON50 bit 7).
+        assert!(!cru.clk_is_enabled(HCLK_RGA2E_1).unwrap());
+        assert!(!cru.clk_is_enabled(ACLK_RGA2E_1).unwrap());
+        assert!(!cru.clk_is_enabled(CLK_CORE_RGA2E_1).unwrap());
+
+        regs[gate49_idx] = 0xffff;
+        let mut g50 = regs[gate50_idx];
+        cru.clk_enable(HCLK_RGA2E_1).unwrap();
+        // Parent HCLK_VPU_ROOT (CON49 bit 2) was ungated before child CON50 bit 5.
+        assert_eq!(regs[gate49_idx], ((1 << 2) << 16));
+        assert_eq!(regs[gate50_idx], ((1 << 5) << 16));
+        apply_hi16_clear(&mut regs[gate50_idx], g50);
+        g50 = regs[gate50_idx];
+        assert!(cru.clk_is_enabled(HCLK_RGA2E_1).unwrap());
+
+        regs[gate49_idx] = 0xffff;
+        cru.clk_enable(ACLK_RGA2E_1).unwrap();
+        assert_eq!(regs[gate49_idx], ((1 << 0) << 16));
+        assert_eq!(regs[gate50_idx], ((1 << 6) << 16));
+        apply_hi16_clear(&mut regs[gate50_idx], g50);
+        g50 = regs[gate50_idx];
+        assert!(cru.clk_is_enabled(ACLK_RGA2E_1).unwrap());
+
+        cru.clk_enable(CLK_CORE_RGA2E_1).unwrap();
+        assert_eq!(regs[gate50_idx], ((1 << 7) << 16));
+        apply_hi16_clear(&mut regs[gate50_idx], g50);
+        assert!(cru.clk_is_enabled(CLK_CORE_RGA2E_1).unwrap());
+
+        // Disabling a child must only gate the child bit without re-gating shared VPU roots.
+        regs[gate49_idx] = 0;
+        cru.clk_disable(HCLK_RGA2E_1).unwrap();
+        assert_eq!(regs[gate49_idx], 0);
+        assert_eq!(regs[gate50_idx], ((1 << 5) << 16) | (1 << 5));
     }
 }

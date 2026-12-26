@@ -11,6 +11,7 @@ use ax_fs_ng::vfs::{FileBackend, FileFlags};
 use ax_media::{
     IoctlCmd, V4l2Error, VideoDevice, VideoFile, VideoIoctl,
     interface::{
+        buffer::Exportbuffer,
         ctrl::{ExtControl, ExtControls},
         event::Event,
     },
@@ -22,6 +23,7 @@ use axpoll_set::PollSet;
 use linux_raw_sys::general::O_EXCL;
 use starry_vm::VmError;
 
+pub(crate) use super::video_allocator::V4l2DmaBufFile;
 use crate::{
     StarryError, StarryResult,
     file::{File as KernelFile, FileLike, Kstat},
@@ -297,13 +299,29 @@ impl V4l2File {
             }
         }
 
-        match self
+        let is_export = matches!(ioctl, VideoIoctl::Modern(IoctlCmd::ExpBuf));
+        let result = self
             .inner
-            .handle_ioctl(&self.session, ioctl, &mut buf[..size])
-        {
+            .handle_ioctl(&self.session, ioctl, &mut buf[..size]);
+        // Extract the reservation on *both* success and error, before any
+        // faultable copy. Dropping it only releases our unpublished slot.
+        let pending = if is_export {
+            super::video_allocator::take_prepared_export()
+        } else {
+            None
+        };
+        match result {
             Ok(()) => {
-                if size > 0 && arg != 0 {
-                    vm_write_slice(current, arg as *mut u8, &buf[..size]).map_err(vm_to_vfs)?;
+                let copy_out =
+                    || vm_write_slice(current, arg as *mut u8, &buf[..size]).map_err(vm_to_vfs);
+                if is_export {
+                    let pending = pending.ok_or(VfsError::Io)?;
+                    if extract_expbuf_fd(&buf[..size]) != Some(pending.fd()) {
+                        return Err(VfsError::Io);
+                    }
+                    publish_after_copy(copy_out, || pending.install())?;
+                } else if size > 0 && arg != 0 {
+                    copy_out()?;
                 }
                 self.drain_events();
                 Ok(0)
@@ -314,6 +332,26 @@ impl V4l2File {
             Err(err) => Err(VfsError::from(map_v4l2_error(err))),
         }
     }
+}
+
+fn extract_expbuf_fd(buf: &[u8]) -> Option<i32> {
+    if buf.len() < core::mem::size_of::<Exportbuffer>() {
+        return None;
+    }
+    // SAFETY: `Exportbuffer` is a `#[repr(C)]` plain integer struct and length was checked above.
+    let exp: Exportbuffer = unsafe { core::ptr::read_unaligned(buf.as_ptr().cast()) };
+    (exp.fd >= 0).then_some(exp.fd)
+}
+
+/// The fd is still reserved while user memory can fault. The closure owns
+/// the reservation, so an error cannot remove any installed descriptor.
+pub(super) fn publish_after_copy(
+    copy_out: impl FnOnce() -> VfsResult<()>,
+    install: impl FnOnce(),
+) -> VfsResult<()> {
+    copy_out()?;
+    install();
+    Ok(())
 }
 
 impl Drop for V4l2File {
@@ -474,5 +512,242 @@ fn map_v4l2_error(err: V4l2Error) -> StarryError {
         V4l2Error::StorageFull => StarryError::StorageFull,
         V4l2Error::OutOfRange => StarryError::OutOfRange,
         V4l2Error::MessageTooLong => StarryError::Io,
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expbuf_fd_extraction_handles_valid_negative_and_truncated_buffers() {
+        let mut exp = Exportbuffer {
+            ty: ax_media::interface::BufType::VIDEO_CAPTURE,
+            index: 0,
+            plane: 0,
+            flags: 0,
+            fd: 11,
+            reserved: [0; 11],
+        };
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&exp as *const Exportbuffer).cast::<u8>(),
+                core::mem::size_of::<Exportbuffer>(),
+            )
+        };
+        assert_eq!(extract_expbuf_fd(bytes), Some(11));
+        assert_eq!(extract_expbuf_fd(&bytes[..8]), None);
+
+        exp.fd = -1;
+        let neg_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&exp as *const Exportbuffer).cast::<u8>(),
+                core::mem::size_of::<Exportbuffer>(),
+            )
+        };
+        assert_eq!(extract_expbuf_fd(neg_bytes), None);
+    }
+
+    #[test]
+    fn vbpool_supports_expbuf_and_dmabuf_lifecycle_with_commit_cache_flush() {
+        extern crate std;
+        use alloc::boxed::Box;
+        use core::{
+            ptr::NonNull,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        use std::sync::Mutex as StdMutex;
+
+        use ax_media::{
+            interface::buffer::Memory,
+            videobuffer::{MemPlane, VbMemOps, VbPool},
+        };
+
+        struct MockDmaAlloc {
+            prepared_bytes: Arc<AtomicUsize>,
+            exported_flags: Arc<StdMutex<Vec<u32>>>,
+            detached: Arc<AtomicUsize>,
+            backing: StdMutex<Vec<Box<[u8]>>>,
+            external: Box<[u8]>,
+        }
+
+        impl VbMemOps for MockDmaAlloc {
+            fn alloc(&self, sizes: &[u32]) -> Result<Vec<MemPlane>, V4l2Error> {
+                let mut storage = vec![0u8; sizes[0] as usize].into_boxed_slice();
+                let ptr = NonNull::new(storage.as_mut_ptr()).unwrap();
+                let mut backing = self.backing.lock().unwrap();
+                let offset = backing.len() * sizes[0] as usize;
+                backing.push(storage);
+                Ok(vec![MemPlane::new(ptr, offset, sizes[0])])
+            }
+            fn release(&self, _planes: &[MemPlane]) {}
+            fn mmap(&self, _plane: &MemPlane) -> Option<(Vec<usize>, Arc<dyn Any + Send + Sync>)> {
+                None
+            }
+            fn prepare_for_device(&self, _plane: &MemPlane, bytesused: usize) {
+                self.prepared_bytes.fetch_add(bytesused, Ordering::SeqCst);
+            }
+            fn supports_dmabuf(&self) -> bool {
+                true
+            }
+            fn export_dmabuf_fd(&self, _plane: &MemPlane, flags: u32) -> Result<i32, V4l2Error> {
+                self.exported_flags.lock().unwrap().push(flags);
+                Ok(17)
+            }
+            fn attach_dmabuf(&self, fd: i32, min_size: u32) -> Result<MemPlane, V4l2Error> {
+                if fd < 0 || self.external.len() < min_size as usize {
+                    return Err(V4l2Error::InvalidArgument);
+                }
+                let ptr = NonNull::new(self.external.as_ptr() as *mut u8).unwrap();
+                Ok(MemPlane::new(ptr, 0, self.external.len() as u32))
+            }
+            fn detach_dmabuf(&self, _plane: &MemPlane) {
+                self.detached.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn mock_clock() -> u64 {
+            123_456_789
+        }
+
+        let prepared = Arc::new(AtomicUsize::new(0));
+        let exported_flags = Arc::new(StdMutex::new(Vec::new()));
+        let detached = Arc::new(AtomicUsize::new(0));
+        let alloc = MockDmaAlloc {
+            prepared_bytes: prepared.clone(),
+            exported_flags: exported_flags.clone(),
+            detached: detached.clone(),
+            backing: StdMutex::new(Vec::new()),
+            external: vec![0u8; 8192].into_boxed_slice(),
+        };
+        let pool = Arc::new(VbPool::new(alloc, 1, 4, mock_clock));
+        assert!(pool.supports_dmabuf());
+
+        // 1. MMAP mode -> EXPBUF succeeds and commit flushes bytesused to device.
+        pool.reqbufs(2, &[4096]).unwrap();
+        assert_eq!(pool.memory(), Memory::MMAP);
+        assert_eq!(pool.expbuf(0, 0, 0x80002), Ok(17));
+        assert_eq!(*exported_flags.lock().unwrap(), [0x80002]);
+        assert_eq!(pool.expbuf(0, 1, 0), Err(V4l2Error::InvalidArgument));
+        assert_eq!(pool.expbuf(9, 0, 0), Err(V4l2Error::InvalidArgument));
+        pool.qbuf(0).unwrap();
+        pool.streamon().unwrap();
+        {
+            let mut lease = pool.acquire();
+            let mut guard = lease.try_acquire().unwrap();
+            guard.as_mut_slice()[..4].copy_from_slice(&[1, 2, 3, 4]);
+            guard.commit(1024);
+        }
+        assert_eq!(prepared.load(Ordering::SeqCst), 1024);
+        assert_eq!(pool.dqbuf(), Ok(0));
+        assert_eq!(pool.buffer_snapshot(0).unwrap().bytesused, 1024);
+        pool.streamoff();
+
+        // 2. DMABUF mode -> QUERYBUF reports min image length before first QBUF;
+        // EXPBUF rejected; QBUF attaches external fd; commit flushes;
+        // DQBUF detaches cleanly while preserving fd/length metadata in snapshot.
+        pool.reqbufs_dmabuf(2, &[4096]).unwrap();
+        assert_eq!(pool.memory(), Memory::DMABUF);
+        assert_eq!(pool.buffer_snapshot(0).unwrap().dmabuf_length, 4096);
+        assert_eq!(pool.buffer_snapshot(1).unwrap().dmabuf_length, 4096);
+        assert_eq!(pool.expbuf(0, 0, 0), Err(V4l2Error::InvalidArgument));
+        assert_eq!(pool.qbuf(0), Err(V4l2Error::InvalidArgument));
+        assert_eq!(pool.qbuf_dmabuf(0, -1), Err(V4l2Error::InvalidArgument));
+        assert_eq!(pool.qbuf_dmabuf(0, 99), Ok(8192));
+        pool.streamon().unwrap();
+        {
+            let mut lease = pool.acquire();
+            let mut guard = lease.try_acquire().unwrap();
+            guard.as_mut_slice()[..4].copy_from_slice(&[9, 8, 7, 6]);
+            guard.commit(2048);
+        }
+        assert_eq!(prepared.load(Ordering::SeqCst), 1024 + 2048);
+        assert_eq!(pool.dqbuf(), Ok(0));
+        assert_eq!(detached.load(Ordering::SeqCst), 1);
+        let snap = pool.buffer_snapshot(0).unwrap();
+        assert_eq!(snap.bytesused, 2048);
+        assert_eq!(snap.dmabuf_fd, Some(99));
+        assert_eq!(snap.dmabuf_length, 8192);
+        assert!(snap.planes.is_empty(), "DMABUF must detach on DQBUF");
+
+        // A bad length must not attach, consume a slot, or replace its metadata.
+        for invalid in [1024, 8193] {
+            assert_eq!(
+                pool.qbuf_dmabuf_with_length(1, 100, invalid),
+                Err(V4l2Error::InvalidArgument)
+            );
+            let empty = pool.buffer_snapshot(1).unwrap();
+            assert!(empty.planes.is_empty());
+            assert_eq!(empty.dmabuf_fd, None);
+            assert_eq!(empty.dmabuf_length, 4096);
+            assert_eq!(detached.load(Ordering::SeqCst), 1);
+        }
+        for (declared, expected) in [(0, 8192), (4096, 4096), (8192, 8192)] {
+            assert_eq!(pool.qbuf_dmabuf_with_length(1, 100, declared), Ok(expected));
+            assert_eq!(pool.buffer_snapshot(1).unwrap().dmabuf_length, expected);
+            let mut lease = pool.acquire();
+            let mut frame = lease.try_acquire().unwrap();
+            assert_eq!(frame.as_mut_slice().len(), expected as usize);
+            frame.commit(expected);
+            assert_eq!(pool.dqbuf(), Ok(1));
+            let done = pool.buffer_snapshot(1).unwrap();
+            assert_eq!(done.dmabuf_length, expected);
+            assert_eq!(done.bytesused, expected);
+            assert!(done.planes.is_empty());
+        }
+        assert_eq!(detached.load(Ordering::SeqCst), 4);
+
+        // Re-queueing and calling streamoff must also detach pending DMABUF cleanly
+        // and restore `dmabuf_length` to `plane_size` for subsequent QUERYBUF calls.
+        assert_eq!(pool.qbuf_dmabuf(1, 100), Ok(8192));
+        pool.streamoff();
+        assert_eq!(detached.load(Ordering::SeqCst), 5);
+        let post_stop = pool.buffer_snapshot(1).unwrap();
+        assert_eq!(post_stop.dmabuf_fd, None);
+        assert_eq!(post_stop.dmabuf_length, 4096);
+    }
+
+    #[test]
+    fn expbuf_copy_fault_cannot_remove_an_unrelated_descriptor() {
+        struct DummyFile;
+        impl Pollable for DummyFile {
+            fn poll(&self) -> IoEvents {
+                IoEvents::empty()
+            }
+            unsafe fn register_shared(
+                &self,
+                _sink: &mut dyn SharedRegistrationSink,
+                _events: IoEvents,
+            ) {
+            }
+        }
+        impl FileLike for DummyFile {
+            fn validate_write_access(&self) -> StarryResult {
+                Ok(())
+            }
+            fn stat(&self) -> StarryResult<Kstat> {
+                Ok(Kstat::default())
+            }
+            fn path(&self) -> Cow<'_, str> {
+                Cow::Borrowed("/dummy")
+            }
+        }
+        let unrelated: Arc<dyn FileLike> = Arc::new(DummyFile);
+        let mut table = crate::file::FileTable::new();
+        let fd = table
+            .add(crate::file::FileDescriptor {
+                inner: unrelated.clone(),
+                cloexec: false,
+            })
+            .ok()
+            .unwrap();
+        assert_eq!(
+            publish_after_copy(
+                || Err(VfsError::BadAddress),
+                || panic!("installed on fault")
+            ),
+            Err(VfsError::BadAddress)
+        );
+        assert!(Arc::ptr_eq(&table.get(fd).unwrap().inner, &unrelated));
     }
 }
