@@ -1567,10 +1567,11 @@ fn completion_cpu(
 pub(crate) fn policy_activity() -> Option<crate::NpuActivity> {
     let runtime = get_runtime().ok()?;
     let cpu = completion_cpu(runtime.rknpu_type, 0, axklib::cpu::resolve_logical_index)?;
-    runtime.admission_epoch().ok()?;
+    let epoch = runtime.admission_epoch().ok()?;
     let counters = runtime.telemetry_snapshot();
     (!counters.quarantined).then_some(crate::NpuActivity {
         cpu,
+        epoch,
         completed: counters.submit_ok,
         busy_ns: counters.per_core_busy_ns[0].saturating_add(counters.per_core_busy_ns[1]),
     })

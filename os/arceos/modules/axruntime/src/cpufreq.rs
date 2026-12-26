@@ -911,7 +911,11 @@ fn demand_cpu(
 ) -> Option<usize> {
     let old = core::mem::replace(previous, current)?;
     let new = current?;
-    if new.cpu != old.cpu || elapsed_ns == 0 || elapsed_ns > 3 * POLL_PERIOD.as_nanos() as u64 {
+    if new.epoch != old.epoch
+        || new.cpu != old.cpu
+        || elapsed_ns == 0
+        || elapsed_ns > 3 * POLL_PERIOD.as_nanos() as u64
+    {
         return None;
     }
     let jobs = new.completed.checked_sub(old.completed)?;
@@ -1191,6 +1195,7 @@ mod tests {
         let mut prev = None;
         let sample = |cpu, completed, busy_ns| {
             Some(ax_driver::NpuActivity {
+                epoch: 0,
                 cpu,
                 completed,
                 busy_ns,
@@ -1230,12 +1235,18 @@ mod tests {
         let period = 100_000_000;
         let sample = |cpu, completed, busy_ns| {
             Some(ax_driver::NpuActivity {
+                epoch: 0,
                 cpu,
                 completed,
                 busy_ns,
             })
         };
+        let resumed = ax_driver::NpuActivity {
+            epoch: 1,
+            ..sample(4, 200, period).unwrap()
+        };
         for (current, elapsed) in [
+            (Some(resumed), period),
             (None, period),
             (sample(4, 200, period), 0),
             (sample(4, 200, 4 * period), 4 * period),

@@ -97,6 +97,8 @@ pub mod rknpu;
 pub struct NpuActivity {
     /// Logical CPU in the RK3576 big cluster.
     pub cpu: usize,
+    /// Changes on suspend, even if the policy worker misses the entire pause.
+    pub epoch: u64,
     /// Successful submissions, including those using more than one core.
     pub completed: u64,
     /// Aggregate core occupancy across both NPU engines.
