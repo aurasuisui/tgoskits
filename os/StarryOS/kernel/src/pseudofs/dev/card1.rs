@@ -1,4 +1,9 @@
-use alloc::{borrow::Cow, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{
+    borrow::Cow,
+    collections::btree_map::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     any::Any,
     convert::TryFrom,
@@ -840,8 +845,12 @@ fn dispatch_action(kind: RknpuAction, value: u32) -> Result<u32, rknpu::Error> {
     rknpu::action(kind)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+type PrimeBacking = dyn Any + Send + Sync;
+
 struct HandleEntry {
+    // The global GEM owns one strong reference. This weak identity shares its
+    // lifetime with the local handle and is removed by close, rollback or drain.
+    prime: Option<Weak<PrimeBacking>>,
     global_handle: u32,
     cpu_base: u64,
     size: usize,
@@ -855,8 +864,8 @@ struct HandleEntry {
 /// without allocating a handle `Vec` or repeatedly locking the global GEM pool.
 struct HandleTable {
     entries: BTreeMap<u32, HandleEntry>,
-    /// Keyed by `(cpu_base, local_handle)` so duplicate imports of the same
-    /// dma-buf retain independent entries until each local handle is removed.
+    /// Distinct allocations can share an address. PRIME verifies backing identity
+    /// within the exact-base range instead of using the address as a unique key.
     cpu_ranges: BTreeMap<(u64, u32), (usize, u32)>,
     max_size: usize,
     next_handle: u32,
@@ -882,6 +891,7 @@ impl HandleTable {
             self.entries.insert(
                 handle,
                 HandleEntry {
+                    prime: None,
                     global_handle,
                     cpu_base,
                     size,
@@ -893,6 +903,15 @@ impl HandleTable {
             return Ok(handle);
         }
         Err(VfsError::NoMemory)
+    }
+
+    fn prime_handle(&self, base: u64, size: usize, backing: &Weak<PrimeBacking>) -> Option<u32> {
+        self.cpu_ranges
+            .range((base, 0)..=(base, u32::MAX))
+            .find_map(|(&(_, local), &(len, _))| {
+                (len == size && self.entries.get(&local)?.prime.as_ref()?.ptr_eq(backing))
+                    .then_some(local)
+            })
     }
 
     fn global_handle(&self, handle: u32) -> VfsResult<u32> {
@@ -1327,7 +1346,7 @@ impl Card1File {
                 prime_rollback = Some(self.drm_prime_handle_to_fd_ioctl(&mut stack_data.0)?);
             }
             DRM_IOCTL_PRIME_FD_TO_HANDLE_NR => {
-                prime_rollback = Some(self.drm_prime_fd_to_handle_ioctl(&mut stack_data.0)?);
+                prime_rollback = self.drm_prime_fd_to_handle_ioctl(&mut stack_data.0)?;
             }
             _ => return Err(VfsError::NotATty.into()),
         }
@@ -1571,50 +1590,95 @@ impl Card1File {
 
     fn drm_prime_handle_to_fd_ioctl(&self, data: &mut [u8]) -> VfsResult<PrimeRollback<'_>> {
         let data = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
-        let exported: Arc<dyn FileLike> = Arc::new(
-            self.exported_gem_buffer(data.handle)
-                .map_err(|_| VfsError::NotFound)?,
-        );
+        let exported = self
+            .exported_gem_buffer(data.handle)
+            .map_err(|_| VfsError::NotFound)?;
+        // Importing an fd exported by this same DRM open must also round-trip
+        // to its original local handle, including for native GEM allocations.
+        self.handles
+            .lock()
+            .entries
+            .get_mut(&data.handle)
+            .ok_or(VfsError::NotFound)?
+            .prime = Some(Arc::downgrade(&exported.retainer));
+        let exported: Arc<dyn FileLike> = Arc::new(exported);
         data.fd = add_file_like(exported.clone(), prime_fd_cloexec(data.flags))
             .map_err(|_| VfsError::NoMemory)?;
         Ok(PrimeRollback::new_fd(data.fd, exported))
     }
 
-    fn drm_prime_fd_to_handle_ioctl(&self, data: &mut [u8]) -> VfsResult<PrimeRollback<'_>> {
+    fn drm_prime_fd_to_handle_ioctl(
+        &self,
+        data: &mut [u8],
+    ) -> VfsResult<Option<PrimeRollback<'_>>> {
         let req = unsafe { &mut *(data.as_mut_ptr() as *mut DrmPrimeHande) };
         let buf = resolve_any_contiguous_dmabuf(req.fd).ok_or(VfsError::InvalidInput)?;
-        let cpu_base = buf.dma_cpu_base().ok_or(VfsError::InvalidInput)?;
-        let size = buf.dma_size();
-        let import_flags = match buf.dma_coherency() {
-            DmaCoherencyKind::Cached => RKNPU_MEM_CACHEABLE,
-            DmaCoherencyKind::Coherent => 0,
-        };
-        let sync_ops = buf
-            .dma_sync_ops()
-            .map(|ops| Arc::new(DmaBufSyncAdapter(ops)) as Arc<dyn ImportedSyncOps>);
-        let global_handle = observed(
-            Call::Gem,
-            rknpu::mem_import_with_sync(
-                buf.dma_phys_base() as u64,
-                cpu_base,
-                size,
-                import_flags,
-                buf.dma_retainer(),
-                sync_ops,
-            ),
-            0,
-            None,
-        )
-        .map_err(map_rknpu_err)?;
-        req.handle = match self.add_handle(global_handle, cpu_base as u64, size) {
-            Ok(handle) => handle,
-            Err(error) => {
-                destroy_gem_or_defer(global_handle);
-                return Err(error);
-            }
-        };
-        Ok(PrimeRollback::new_import(self, req.handle, global_handle))
+        let (local, created) = import_prime(
+            || self.handles.lock(),
+            &*buf,
+            |cpu_base, size, backing| {
+                let flags = match buf.dma_coherency() {
+                    DmaCoherencyKind::Cached => RKNPU_MEM_CACHEABLE,
+                    DmaCoherencyKind::Coherent => 0,
+                };
+                let sync_ops = buf
+                    .dma_sync_ops()
+                    .map(|ops| Arc::new(DmaBufSyncAdapter(ops)) as Arc<dyn ImportedSyncOps>);
+                observed(
+                    Call::Gem,
+                    rknpu::mem_import_with_sync(
+                        buf.dma_phys_base() as u64,
+                        cpu_base,
+                        size,
+                        flags,
+                        backing,
+                        sync_ops,
+                    ),
+                    0,
+                    None,
+                )
+                .map_err(map_rknpu_err)
+            },
+            destroy_gem_or_defer,
+        )?;
+        req.handle = local;
+        // A failed copyout may undo only a newly imported handle.
+        Ok(created.map(|global| PrimeRollback::new_import(self, local, global)))
     }
+}
+
+/// The caller holds Card1File::operation from lookup through copyout, so
+/// concurrent dup users cannot publish duplicate handles or race GEM_CLOSE.
+/// As in DRM, repeated imports share a single close obligation.
+fn import_prime<G: core::ops::DerefMut<Target = HandleTable>>(
+    lock_handles: impl Fn() -> G,
+    buf: &dyn ContiguousDmaBuf,
+    create: impl FnOnce(usize, usize, Arc<PrimeBacking>) -> VfsResult<u32>,
+    rollback: impl FnOnce(u32),
+) -> VfsResult<(u32, Option<u32>)> {
+    let base = buf.dma_cpu_base().ok_or(VfsError::InvalidInput)?;
+    let size = buf.dma_size();
+    let backing = buf.dma_retainer();
+    let identity = Arc::downgrade(&backing);
+    if let Some(local) = lock_handles().prime_handle(base as u64, size, &identity) {
+        return Ok((local, None));
+    }
+    let global = create(base, size, backing)?;
+    let mut table = lock_handles();
+    let local = match table.insert(global, base as u64, size) {
+        Ok(local) => local,
+        Err(error) => {
+            drop(table);
+            rollback(global);
+            return Err(error);
+        }
+    };
+    table
+        .entries
+        .get_mut(&local)
+        .expect("fresh GEM handle")
+        .prime = Some(identity);
+    Ok((local, Some(global)))
 }
 
 fn resolve_existing_mem_create(
@@ -2723,6 +2787,84 @@ mod tests {
         assert_eq!(file_a.find_cpu_range(0x1000_0000, 0, 64), None);
         assert_eq!(file_a.max_size, 0x2000);
         assert_eq!(file_a.find_cpu_range(0x2000_0000, 0, 0x2000), Some(102));
+    }
+
+    #[test]
+    fn prime_duplicates_share_one_handle_and_one_close_per_drm_open() {
+        use core::cell::RefCell;
+
+        use crate::file::dmabuf::file_as_contiguous_dmabuf;
+        let range = PhysAddrRange::from_start_size(0x4000_0000.into(), 0x2000);
+        let page = Arc::new(());
+        let lifetime = Arc::downgrade(&page);
+        let file: Arc<dyn FileLike> = Arc::new(ExportedGemBuffer::new(
+            range,
+            GemCachePolicy::NonCacheable,
+            page,
+        ));
+        let dup = file.clone();
+        let a = RefCell::new(HandleTable::new());
+        let b = RefCell::new(HandleTable::new());
+        let mut global_pins = BTreeMap::new();
+        let mut import = |table: &RefCell<HandleTable>, fd: Arc<dyn FileLike>, global| {
+            let buf = file_as_contiguous_dmabuf(fd).unwrap();
+            import_prime(
+                || table.borrow_mut(),
+                &*buf,
+                |_, _, backing| {
+                    assert!(global_pins.insert(global, backing).is_none());
+                    Ok(global)
+                },
+                |_| panic!("rollback"),
+            )
+            .unwrap()
+        };
+        let (local, first) = import(&a, file.clone(), 77);
+        assert_eq!(first, Some(77));
+        assert_eq!(import(&a, dup.clone(), 78), (local, None));
+        let (other, second) = import(&b, dup, 79);
+        assert_eq!(second, Some(79));
+        assert_eq!(a.borrow().global_handle(local), Ok(77));
+        assert_eq!(b.borrow().global_handle(other), Ok(79));
+        let unrelated: Arc<dyn FileLike> = Arc::new(ExportedGemBuffer::new(
+            range,
+            GemCachePolicy::NonCacheable,
+            Arc::new(()),
+        ));
+        let (distinct, fresh) = import(&a, unrelated, 80);
+        assert_ne!(local, distinct);
+        assert_eq!(fresh, Some(80));
+        assert_eq!(global_pins.len(), 3);
+        let mut query = RknpuMemCreate {
+            handle: local,
+            ..Default::default()
+        };
+        resolve_existing_mem_create(&a.borrow(), &mut query, |global| {
+            assert_eq!(global, 77);
+            Ok(GemBufferInfo {
+                obj_addr: 0x4000_0000,
+                dma_addr: 0x4000_0000,
+                size: 0x2000,
+                flags: 0,
+                cache_policy: GemCachePolicy::NonCacheable,
+            })
+        })
+        .unwrap();
+        assert_eq!(query.size, 0x2000);
+        drop(file);
+        assert_eq!(lifetime.strong_count(), 2);
+        destroy_local_handle_in(&mut a.borrow_mut(), local, |global| {
+            global_pins.remove(&global).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(a.borrow().global_handle(local), Err(VfsError::InvalidInput));
+        assert_eq!(lifetime.strong_count(), 1);
+        for global in b.borrow_mut().drain_global_handles() {
+            global_pins.remove(&global).unwrap();
+        }
+        assert!(lifetime.upgrade().is_none());
+        assert_eq!(a.borrow_mut().drain_global_handles(), [80]);
     }
 
     #[test]
