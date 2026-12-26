@@ -364,6 +364,9 @@ pub struct ClusterRuntime {
     pub thermal: ThermalState,
     pub current: HardwarePoint,
     pub faulted: bool,
+    // A clock write may have latched even when full OPP verification failed.
+    // Keep that uncertainty separate from the last fully verified point.
+    unverified_rate_bound_hz: Option<u64>,
 }
 
 impl ClusterRuntime {
@@ -374,6 +377,7 @@ impl ClusterRuntime {
             thermal,
             current: initial,
             faulted: false,
+            unverified_rate_bound_hz: None,
         }
     }
 
@@ -443,11 +447,13 @@ impl Rk3576CpuFreqCoordinator {
             CpuCluster::Little => {
                 let cci_floor = if self.little.table.shared_cci {
                     required_little_opp_for_big(
-                        self.big.current.frequency_hz,
+                        self.big
+                            .unverified_rate_bound_hz
+                            .unwrap_or(self.big.current.frequency_hz),
                         self.big.table.cci_freq_percent,
                         &self.little.table.opps,
                     )
-                    .unwrap_or(little_max)
+                    .unwrap_or_else(|| self.little.max_table_hz())
                 } else {
                     self.little.min_table_hz()
                 };
@@ -520,6 +526,13 @@ impl Rk3576CpuFreqCoordinator {
                 Ok(confirmed)
             }
             Err(err) => {
+                let upper = runtime.current.frequency_hz.max(target.frequency_hz);
+                runtime.unverified_rate_bound_hz = Some(match err {
+                    TransitionError::ClockReadbackMismatch { actual_hz, .. } => {
+                        upper.max(actual_hz)
+                    }
+                    _ => upper,
+                });
                 runtime.faulted = true;
                 Err(err)
             }
@@ -535,6 +548,11 @@ impl Rk3576CpuFreqCoordinator {
     ) -> Result<HardwarePoint, TransitionError> {
         let runtime = self.cluster_mut(cluster);
         let hz = hw.get_rate_hz()?;
+        // Only a fresh, recognized clock rate can relax the CCI floor. A
+        // separate voltage/margin fault must still prevent new transitions.
+        if runtime.faulted && runtime.table.find_opp(hz).is_some() {
+            runtime.unverified_rate_bound_hz = Some(hz);
+        }
         let uv = hw.get_voltage_uv()?;
         let rm = hw.get_read_margin()?;
         let opp = runtime
@@ -579,6 +597,7 @@ impl Rk3576CpuFreqCoordinator {
             read_margin: rm,
         };
         runtime.current = point;
+        runtime.unverified_rate_bound_hz = None;
         runtime.faulted = false;
         Ok(point)
     }
@@ -663,7 +682,7 @@ impl Rk3576CpuFreqCoordinator {
         }
 
         // Step 2: Independently recover/throttle Little respecting the live CCI floor
-        // against `self.big.current.frequency_hz`.
+        // even when the last fully verified Big point predates a clock write.
         if self.little.faulted
             && let Err(err) = self.recover_cluster(CpuCluster::Little, little_hw)
         {
@@ -745,6 +764,7 @@ mod tests {
         margin: u32,
         ops: Vec<Op>,
         fail_clock_on: Option<u64>,
+        fail_clock_read: bool,
         mismatch_clock_on: Option<u64>,
         fail_volt_on: Option<u32>,
         fail_margin_on: Option<u32>,
@@ -758,6 +778,7 @@ mod tests {
                 margin,
                 ops: Vec::new(),
                 fail_clock_on: None,
+                fail_clock_read: false,
                 mismatch_clock_on: None,
                 fail_volt_on: None,
                 fail_margin_on: None,
@@ -767,6 +788,9 @@ mod tests {
 
     impl TransitionBackend for MockClusterHw {
         fn get_rate_hz(&mut self) -> Result<u64, TransitionError> {
+            if self.fail_clock_read {
+                return Err(TransitionError::ClockReadFailed);
+            }
             Ok(self.hz)
         }
         fn set_rate_hz(&mut self, hz: u64) -> Result<(), TransitionError> {
@@ -1086,6 +1110,45 @@ mod tests {
         coord
             .refresh_limits(Some(35_000), Some(35_000), &mut lit_hw, &mut big_hw)
             .unwrap();
+        assert!(!coord.big.faulted);
+    }
+
+    #[test]
+    fn big_clock_applied_then_unreadable_holds_cci_until_verified_downshift() {
+        let (mut coord, mut little, mut big) =
+            build_coordinator(OppAdmissionTier::Tier1FixedMargin);
+        coord
+            .refresh_limits(Some(35_000), Some(35_000), &mut little, &mut big)
+            .unwrap();
+        big.fail_clock_read = true;
+        assert_eq!(
+            coord.set_frequency(CpuCluster::Big, 1_800_000_000, &mut little, &mut big),
+            Err(TransitionError::ClockReadFailed)
+        );
+        assert_eq!(
+            (big.hz, coord.big.current.frequency_hz),
+            (1_800_000_000, 1_200_000_000)
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                coord.refresh_limits(None, Some(40_000), &mut little, &mut big),
+                Err(TransitionError::ClockReadFailed)
+            );
+            assert_eq!(little.hz, 1_608_000_000);
+            assert!(little.hz >= cci_minimum_hz(big.hz, coord.big.table.cci_freq_percent.unwrap()));
+            assert_eq!(
+                coord.set_frequency(CpuCluster::Little, 1_200_000_000, &mut little, &mut big),
+                Err(TransitionError::OppUnavailable)
+            );
+        }
+        big.fail_clock_read = false;
+        coord.recover_cluster(CpuCluster::Big, &mut big).unwrap();
+        assert_eq!(coord.big.current.frequency_hz, big.hz);
+        assert_eq!(coord.limits(CpuCluster::Little).min_hz, 1_608_000_000);
+        coord
+            .refresh_limits(None, Some(40_000), &mut little, &mut big)
+            .unwrap();
+        assert_eq!((big.hz, little.hz), (1_416_000_000, 1_200_000_000));
         assert!(!coord.big.faulted);
     }
 
