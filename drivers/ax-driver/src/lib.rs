@@ -91,6 +91,30 @@ pub mod pwm;
 pub mod rga;
 #[cfg(feature = "rknpu")]
 pub mod rknpu;
+
+/// Cumulative counters sampled by the policy worker, never an admission grant.
+#[derive(Clone, Copy, Debug)]
+pub struct NpuActivity {
+    /// Logical CPU in the RK3576 big cluster.
+    pub cpu: usize,
+    /// Successful submissions, including those using more than one core.
+    pub completed: u64,
+    /// Aggregate core occupancy across both NPU engines.
+    pub busy_ns: u64,
+}
+
+/// No per-submit callback, live OPP query or rail access.
+pub fn rk3576_npu_activity() -> Option<NpuActivity> {
+    #[cfg(all(feature = "rknpu", feature = "rk3576-cpufreq", target_arch = "aarch64"))]
+    {
+        rknpu::policy_activity()
+    }
+    #[cfg(not(all(feature = "rknpu", feature = "rk3576-cpufreq", target_arch = "aarch64")))]
+    {
+        None
+    }
+}
+
 #[cfg(feature = "serial")]
 pub mod serial;
 #[cfg(any(

@@ -1563,6 +1563,19 @@ fn completion_cpu(
     resolve(0x100 + core)
 }
 
+#[cfg(all(feature = "rk3576-cpufreq", target_arch = "aarch64"))]
+pub(crate) fn policy_activity() -> Option<crate::NpuActivity> {
+    let runtime = get_runtime().ok()?;
+    let cpu = completion_cpu(runtime.rknpu_type, 0, axklib::cpu::resolve_logical_index)?;
+    runtime.admission_epoch().ok()?;
+    let counters = runtime.telemetry_snapshot();
+    (!counters.quarantined).then_some(crate::NpuActivity {
+        cpu,
+        completed: counters.submit_ok,
+        busy_ns: counters.per_core_busy_ns[0].saturating_add(counters.per_core_busy_ns[1]),
+    })
+}
+
 /// Preferred online CPU for a fixed NPU SPI. Other SoCs retain platform routing.
 pub fn preferred_irq_cpu(core: usize) -> Option<usize> {
     completion_cpu(

@@ -516,11 +516,13 @@ fn parse_governor(bootargs: Option<&str>) -> Governor {
 fn domain_snapshot(
     driver: &mut rdif_cpufreq::CpuFreq,
     domain: DomainId,
+    states: &[DomainState],
 ) -> Result<DomainSnapshot, FrequencyError> {
-    let info = driver
-        .domains()?
-        .into_iter()
-        .find(|info| info.id == domain)
+    // Domain membership is fixed at worker start after all CPUs are online.
+    let info = states
+        .iter()
+        .find(|state| state.info.id == domain)
+        .map(|state| state.info.clone())
         .ok_or(FrequencyError::InvalidDomain)?;
     Ok(DomainSnapshot {
         info,
@@ -541,7 +543,7 @@ fn handle_request(
         Request::Domains(done) => done.finish(with_device(device, |driver| driver.domains())),
         Request::Snapshot(domain, done) => {
             done.finish(with_device(device, |driver| {
-                domain_snapshot(driver, domain)
+                domain_snapshot(driver, domain, states)
             }));
         }
         Request::AvailableOpps(domain, done) => {
@@ -572,7 +574,7 @@ fn handle_request(
                 states[index].policy = Policy::Governor(governor);
                 states[index].last_fixed_adjustment = None;
                 if governor == Governor::Performance {
-                    apply_policies(device, states, &[], true, &[])
+                    apply_policies(device, states, &[], true, &[], None)
                 } else {
                     Ok(())
                 }
@@ -586,7 +588,7 @@ fn handle_request(
                     state.last_fixed_adjustment = None;
                 }
                 if governor == Governor::Performance {
-                    apply_policies(device, states, &[], true, &[])
+                    apply_policies(device, states, &[], true, &[], None)
                 } else {
                     Ok(())
                 }
@@ -692,6 +694,15 @@ struct PolicyDecision {
     fixed_adjustment: Option<(u64, u64)>,
 }
 
+fn demand_floor(
+    boost_cpu: Option<usize>,
+    cpus: &[usize],
+    eligible: &[OperatingPoint],
+) -> Option<u64> {
+    boost_cpu.filter(|cpu| cpus.contains(cpu))?;
+    eligible.last().map(|opp| opp.frequency_hz)
+}
+
 fn target_frequency(
     driver: &mut rdif_cpufreq::CpuFreq,
     state: &DomainState,
@@ -699,6 +710,7 @@ fn target_frequency(
     samples: &[(usize, u64)],
     priming: bool,
     guest_hints: &[GuestHint],
+    boost_cpu: Option<usize>,
 ) -> Result<PolicyDecision, FrequencyError> {
     let domain = state.info.id;
     let reference_opps = all_reference_opps(driver, domain)?;
@@ -719,7 +731,8 @@ fn target_frequency(
                         .map(|(_, pct)| *pct)
                 })
                 .collect();
-            next_ondemand_frequency(&percents, current, &opps, priming)
+            demand_floor(boost_cpu, &state.info.cpu_ids, &opps)
+                .or_else(|| next_ondemand_frequency(&percents, current, &opps, priming))
         }
     };
     let guest_floor = guest_floor_with_reference(guest_hints, domain_index, &opps, &reference_opps);
@@ -830,12 +843,20 @@ fn apply_policies(
     samples: &[(usize, u64)],
     priming: bool,
     guest_hints: &[GuestHint],
+    boost_cpu: Option<usize>,
 ) -> Result<(), FrequencyError> {
     let mut first_error = None;
     for (domain_index, state) in states.iter_mut().enumerate() {
         let result = with_device(device, |driver| {
-            let decision =
-                target_frequency(driver, state, domain_index, samples, priming, guest_hints)?;
+            let decision = target_frequency(
+                driver,
+                state,
+                domain_index,
+                samples,
+                priming,
+                guest_hints,
+                boost_cpu,
+            )?;
             if let Some(target) = decision.target {
                 driver.set_frequency(state.info.id, target)?;
             }
@@ -880,8 +901,37 @@ fn apply_policies(
     first_error.map_or(Ok(()), Err)
 }
 
-fn sample_load(busy: &mut [CpuBusy], last_poll_ns: &mut Option<u64>) -> (Vec<(usize, u64)>, bool) {
-    let now_ns = axklib::time::monotonic_nanos();
+// A quiet window removes the hint immediately. Require both a stream of
+// jobs and at least half a core of aggregate occupancy. Sleep, reset and
+// backwards counters invalidate the baseline rather than extending a hint.
+fn demand_cpu(
+    previous: &mut Option<ax_driver::NpuActivity>,
+    current: Option<ax_driver::NpuActivity>,
+    elapsed_ns: u64,
+) -> Option<usize> {
+    let old = core::mem::replace(previous, current)?;
+    let new = current?;
+    if new.cpu != old.cpu || elapsed_ns == 0 || elapsed_ns > 3 * POLL_PERIOD.as_nanos() as u64 {
+        return None;
+    }
+    let jobs = new.completed.checked_sub(old.completed)?;
+    let busy = new.busy_ns.checked_sub(old.busy_ns)?;
+    (jobs.saturating_mul(POLL_PERIOD.as_nanos() as u64) >= 32 * elapsed_ns
+        && busy >= elapsed_ns.div_ceil(2))
+    .then_some(new.cpu)
+}
+
+fn remaining(now: u64, last: Option<u64>) -> Duration {
+    last.and_then(|t| now.checked_sub(t))
+        .map(|elapsed| POLL_PERIOD.saturating_sub(Duration::from_nanos(elapsed)))
+        .unwrap_or_default()
+}
+
+fn sample_load(
+    busy: &mut [CpuBusy],
+    last_poll_ns: &mut Option<u64>,
+    now_ns: u64,
+) -> (Vec<(usize, u64)>, bool) {
     let (window_ns, priming) = observe_window(now_ns, *last_poll_ns);
     *last_poll_ns = Some(now_ns);
     let mut samples = Vec::with_capacity(busy.len());
@@ -946,6 +996,7 @@ fn run_worker(device: Device, infos: Vec<DomainInfo>, initial: Governor) {
         }
     }
     let mut last_poll_ns = None;
+    let mut activity = None;
     let mut last_refresh_error = None;
     loop {
         let refresh = with_device(&device, |driver| driver.refresh_limits());
@@ -958,15 +1009,42 @@ fn run_worker(device: Device, infos: Vec<DomainInfo>, initial: Governor) {
                 last_refresh_error = Some(error);
             }
         }
+        let mut changed = false;
         for request in request_batch(|| REQUESTS.lock().pop_front()) {
+            changed |= matches!(
+                &request,
+                Request::SetDomainGovernor(..)
+                    | Request::SetGovernor(..)
+                    | Request::SetFixed(..)
+                    | Request::SetUserspace(..)
+            );
             handle_request(request, &device, &mut states, refresh);
         }
-        let (samples, priming) = sample_load(&mut busy, &mut last_poll_ns);
+        // Reading sysfs must not truncate a load window. Refresh thermal
+        // limits every batch as before, and still serve writes synchronously.
+        let now = axklib::time::monotonic_nanos();
         let guest_hints = GUEST_REQUESTS.lock().hints.clone();
-        if refresh.is_ok() {
-            let _ = apply_policies(&device, &mut states, &samples, priming, &guest_hints);
+        if remaining(now, last_poll_ns).is_zero() {
+            let elapsed = last_poll_ns.map_or(0, |last| now.saturating_sub(last));
+            let (samples, priming) = sample_load(&mut busy, &mut last_poll_ns, now);
+            let boost_cpu = demand_cpu(&mut activity, ax_driver::rk3576_npu_activity(), elapsed);
+            if refresh.is_ok() {
+                let _ = apply_policies(
+                    &device,
+                    &mut states,
+                    &samples,
+                    priming,
+                    &guest_hints,
+                    boost_cpu,
+                );
+            }
+        } else if refresh.is_ok() && (changed || !guest_hints.is_empty()) {
+            let _ = apply_policies(&device, &mut states, &[], true, &guest_hints, None);
         }
-        WAKE.wait_timeout_until(POLL_PERIOD, || !REQUESTS.lock().is_empty());
+        let delay = remaining(axklib::time::monotonic_nanos(), last_poll_ns);
+        if !delay.is_zero() {
+            WAKE.wait_timeout_until(delay, || !REQUESTS.lock().is_empty());
+        }
     }
 }
 
@@ -1091,6 +1169,89 @@ mod tests {
         assert_eq!(observe_window(10, None), (1, true));
         assert_eq!(observe_window(110, Some(10)), (100, false));
         assert_eq!(observe_window(90, Some(110)), (1, false));
+    }
+
+    #[test]
+    fn reads_do_not_move_sampling_deadline_or_hide_clock_reset() {
+        let start = Some(123);
+        for elapsed in (0..100_000_000).step_by(10_000) {
+            assert_eq!(
+                super::remaining(123 + elapsed, start).as_nanos(),
+                (100_000_000 - elapsed) as u128
+            );
+        }
+        assert!(super::remaining(100_000_123, start).is_zero());
+        assert!(super::remaining(122, start).is_zero());
+        assert!(super::remaining(123, None).is_zero());
+    }
+
+    #[test]
+    fn npu_hint_needs_sustained_work_and_releases_to_normal_idle_decay() {
+        use super::{demand_cpu, demand_floor};
+        let mut prev = None;
+        let sample = |cpu, completed, busy_ns| {
+            Some(ax_driver::NpuActivity {
+                cpu,
+                completed,
+                busy_ns,
+            })
+        };
+        let period = 100_000_000;
+        assert_eq!(demand_cpu(&mut prev, sample(5, 0, 0), period), None);
+        assert_eq!(demand_cpu(&mut prev, sample(5, 1, period), period), None);
+        assert_eq!(
+            demand_cpu(&mut prev, sample(5, 33, period + 1), period),
+            None
+        );
+        assert_eq!(
+            demand_cpu(&mut prev, sample(5, 65, 2 * period), 2 * period),
+            None
+        );
+        let hint = demand_cpu(&mut prev, sample(5, 97, 2 * period + period / 2), period);
+        assert_eq!(hint, Some(5));
+        let capped = [408, 816].map(|frequency_hz| OperatingPoint {
+            frequency_hz,
+            voltage_uv: None,
+        });
+        assert_eq!(demand_floor(hint, &[0, 1], &capped), None);
+        assert_eq!(demand_floor(hint, &[4, 5], &[]), None);
+        assert_eq!(demand_floor(hint, &[4, 5], &capped), Some(816));
+        let idle = demand_cpu(&mut prev, sample(5, 97, 2 * period + period / 2), period);
+        assert_eq!(demand_floor(idle, &[4, 5], &capped), None);
+        assert_eq!(
+            next_ondemand_frequency(&[0, 0], 816, &capped, false),
+            Some(408)
+        );
+    }
+
+    #[test]
+    fn npu_hint_resets_on_unavailable_stale_or_discontinuous_samples() {
+        use super::demand_cpu;
+        let period = 100_000_000;
+        let sample = |cpu, completed, busy_ns| {
+            Some(ax_driver::NpuActivity {
+                cpu,
+                completed,
+                busy_ns,
+            })
+        };
+        for (current, elapsed) in [
+            (None, period),
+            (sample(4, 200, period), 0),
+            (sample(4, 200, 4 * period), 4 * period),
+            (sample(5, 200, period), period),
+            (sample(4, 0, period), period),
+            (sample(4, 200, 0), period),
+        ] {
+            let mut prev = sample(4, 100, 1);
+            assert_eq!(demand_cpu(&mut prev, current, elapsed), None);
+            if current.is_none() {
+                assert_eq!(
+                    demand_cpu(&mut prev, sample(4, 300, 2 * period), period),
+                    None
+                );
+            }
+        }
     }
 
     #[test]
