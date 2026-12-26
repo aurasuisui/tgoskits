@@ -195,6 +195,30 @@ fn device_mapping_attributes(device: &DeviceMmap) -> MappingFlags {
     }
 }
 
+/// Linux do_mmap requires read access even for a write-only PROT_WRITE
+/// request. Private writes need a COW backend, never a writable linear alias.
+fn dma_buf_mmap_rights(
+    open_flags: u32,
+    map_type: MmapFlags,
+    prot: MmapProt,
+) -> StarryResult<MappingFlags> {
+    let mode = open_flags & O_ACCMODE;
+    if !matches!(mode, O_RDONLY | O_RDWR) {
+        return Err(StarryError::PermissionDenied);
+    }
+    let mut maximum = MappingFlags::USER | MappingFlags::READ;
+    if map_type == MmapFlags::PRIVATE || mode == O_RDWR {
+        maximum |= MappingFlags::WRITE;
+    }
+    if prot.contains(MmapProt::EXEC) {
+        maximum |= MappingFlags::EXECUTE;
+    }
+    if !maximum.contains(MappingFlags::from(prot)) {
+        return Err(StarryError::PermissionDenied);
+    }
+    Ok(maximum)
+}
+
 pub fn sys_mmap(
     current: &crate::task::UserTaskRef,
     addr: usize,
@@ -296,6 +320,14 @@ pub fn sys_mmap(
     } else {
         Some(get_file_like(fd)?)
     };
+    // Check the pinned file before probing a device or replacing a MAP_FIXED
+    // range. DMA-BUF exporters carry a real O_ACCMODE. Unrelated anonymous
+    // device files (e.g. perf rings) use their own access contracts.
+    let dma_buf_rights = file
+        .as_ref()
+        .filter(|file| crate::file::dmabuf::file_as_contiguous_dmabuf(Arc::clone(file)).is_some())
+        .map(|file| dma_buf_mmap_rights(file.open_flags(), map_type, permission_flags))
+        .transpose()?;
     // Only probe `device_mmap` for MAP_SHARED. MAP_PRIVATE always maps
     // through the file_mmap/CoW path below and never consumes this result, so
     // calling it would be wasted work — and for fds whose `device_mmap` has
@@ -787,7 +819,14 @@ pub fn sys_mmap(
     let populate = map_flags.intersects(MmapFlags::POPULATE | MmapFlags::LOCKED);
     let replace_existing =
         map_flags.contains(MmapFlags::FIXED) && !map_flags.contains(MmapFlags::FIXED_NOREPLACE);
-    let maximum_mapping_flags = maximum_mapping_flags_for_backend(&backend, mapping_flags);
+    // mprotect checks this immutable VMA envelope before editing any PTE.
+    // Preserve device attributes while bounding access by the exporting fd.
+    let maximum_mapping_flags = match dma_buf_rights {
+        Some(rights) if map_type == MmapFlags::SHARED => {
+            rights | (mapping_flags & MappingFlags::UNCACHED)
+        }
+        _ => maximum_mapping_flags_for_backend(&backend, mapping_flags),
+    };
     let permissions = crate::mm::MappingPermissions {
         current: mapping_flags,
         reported: reported_mapping_flags,
@@ -1871,6 +1910,46 @@ fn mmap_device_map_len_rules_hold_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
+    #[test]
+    fn mmap_dma_buf_access_precedes_fixed_replacement_and_limits_mprotect() {
+        use super::*;
+        for mode in [O_RDONLY, O_WRONLY, O_RDWR] {
+            for kind in [MmapFlags::SHARED, MmapFlags::PRIVATE] {
+                for prot in [
+                    MmapProt::READ,
+                    MmapProt::WRITE,
+                    MmapProt::READ | MmapProt::WRITE,
+                ] {
+                    let may_write = mode == O_RDWR || kind == MmapFlags::PRIVATE;
+                    let allowed =
+                        mode != O_WRONLY && (may_write || !prot.contains(MmapProt::WRITE));
+                    let rights = dma_buf_mmap_rights(mode | O_CLOEXEC, kind, prot);
+                    if allowed {
+                        let maximum = rights.unwrap();
+                        assert!(maximum.contains(MappingFlags::from(prot)));
+                        assert_eq!(
+                            maximum.contains(MappingFlags::from(MmapProt::WRITE)),
+                            may_write
+                        );
+                    } else {
+                        assert!(matches!(rights, Err(StarryError::PermissionDenied)));
+                    }
+                }
+            }
+        }
+
+        // Model the caller's commit point with an existing VMA. Failed
+        // preflight cannot be used to build replacement permissions.
+        let mut old = MappingFlags::READ | MappingFlags::USER;
+        let original = old;
+        let fixed = MmapFlags::FIXED | MmapFlags::SHARED;
+        let result = dma_buf_mmap_rights(O_RDONLY, fixed & MmapFlags::TYPE, MmapProt::WRITE)
+            .map(|rights| old = rights);
+        assert!(matches!(result, Err(StarryError::PermissionDenied)));
+        assert_eq!(old, original);
+        assert!(!old.contains(MappingFlags::from(MmapProt::WRITE)));
+    }
+
     #[test]
     fn mmap_device_map_len_rules_hold() {
         assert!(super::mmap_device_map_len_rules_hold_for_test());
