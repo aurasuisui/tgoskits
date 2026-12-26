@@ -413,6 +413,7 @@ impl Meter {
         })
     }
 
+    /// Copy one generation under the activity lock without querying hardware.
     pub(super) fn cached_opp_snapshot(&self) -> Option<OppSnapshot> {
         self.activity.lock().cached_opp_snapshot()
     }
@@ -1822,6 +1823,17 @@ mod tests {
         assert_eq!(initial_cached.max_hz, PEAK.hz);
         assert_eq!(initial_cached.seq, 1);
         assert_eq!(initial_cached.flags, 0);
+
+        // Even when a live read fails, the same generation remains available
+        // from the cache. Reads do not themselves count as new publications.
+        control.hw.fault = Some(StepFault::ReadFailAt(0, Error::PowerRead));
+        assert_eq!(control.snapshot(), Err(Error::PowerRead));
+        assert_eq!(control.meter.cached_opp_snapshot(), Some(initial_cached));
+        assert_eq!(control.meter.cached_opp_snapshot(), Some(initial_cached));
+        control.hw.fault = None;
+        let unchanged = control.snapshot().unwrap();
+        assert_eq!(unchanged.seq, initial_cached.seq);
+        assert_eq!(unchanged.flags, OPP_FLAG_LIVE_HW);
 
         let mut worker = None;
         assert_eq!(

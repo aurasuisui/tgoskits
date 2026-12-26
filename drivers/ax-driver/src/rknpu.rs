@@ -221,6 +221,7 @@ pub struct OppSnapshot {
     pub uv: u32,
     pub read_margin: u32,
     pub max_hz: u32,
+    /// Publication generation (wrapping). Repeated reads can share a value.
     pub seq: u64,
     pub flags: u32,
 }
@@ -1573,8 +1574,9 @@ pub fn telemetry_snapshot() -> Option<TelemetrySnapshot> {
         .map(|runtime| runtime.telemetry_snapshot())
 }
 
-/// Returns a lock-free cached operating-point snapshot without touching I2C or
-/// SCMI hardware. Intended for `/proc/rknpu` and non-blocking diagnostics.
+/// Returns the last published operating point without I2C or SCMI access.
+/// Runtime lookup and the activity snapshot take short locks. Unlike the live
+/// ioctl, this path does not serialize a new hardware read with transitions.
 pub fn cached_opp_snapshot() -> Option<OppSnapshot> {
     #[cfg(any(target_arch = "aarch64", test))]
     {

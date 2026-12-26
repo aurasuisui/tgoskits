@@ -220,7 +220,8 @@ pub(crate) fn rknpu_irq_stats() -> RknpuIrqStats {
     }
 }
 
-/// Formats lock-free RKNPU IRQ, WaitQueue, telemetry, and cached OPP status for `/proc/rknpu`.
+/// Formats IRQ counters, scheduler status, telemetry and cached OPP data.
+/// Gathering the inputs uses short locks and does not read I2C or SCMI.
 pub(crate) fn format_rknpu_proc_status(
     available: bool,
     irq_stats: RknpuIrqStats,
@@ -634,13 +635,13 @@ const READ_NPU_STATS: u32 = 0x80e8_4e71;
 type NpuStats = [u64; 29];
 
 // Private read-only device-level telemetry ioctl: _IOR('N', 0x72, __u64[18]).
-// Lock-free atomic snapshot outside `Card1File::operation`, `MONITORS`, and
+// Atomic counters outside `Card1File::operation`, `MONITORS`, and
 // deferred GEM cleanup; remains readable when the device is quarantined.
 const READ_NPU_DEVICE_STATS: u32 = 0x8090_4e72;
 type NpuDeviceStats = [u64; 18];
 
 // Private read-only atomic OPP snapshot ioctl: _IOR('N', 0x73, __u64[6]).
-// Serialized only against `POWER_CONTROL` (outside `Card1File::operation`,
+// Serialized against transitions by `POWER_CONTROL` (outside `Card1File::operation`,
 // `MONITORS`, and deferred GEM cleanup); unprivileged read-only matching
 // `GetFreq`/`GetVolt` so callers can query `(hz, uv, read_margin)` atomically
 // without tearing across concurrent governor transitions.
