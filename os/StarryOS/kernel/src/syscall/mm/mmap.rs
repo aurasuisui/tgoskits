@@ -185,6 +185,16 @@ bitflags::bitflags! {
     }
 }
 
+/// Offset resolution and page truncation must never change memory type.
+fn device_mapping_attributes(device: &DeviceMmap) -> MappingFlags {
+    match device {
+        DeviceMmap::Physical(..) | DeviceMmap::PhysicalResolved(..) => MappingFlags::UNCACHED,
+        #[cfg(feature = "rknpu")]
+        DeviceMmap::PhysicalResolvedPageCapped(..) => MappingFlags::UNCACHED,
+        _ => MappingFlags::empty(),
+    }
+}
+
 pub fn sys_mmap(
     current: &crate::task::UserTaskRef,
     addr: usize,
@@ -456,9 +466,11 @@ pub fn sys_mmap(
                 let Some(device_mmap) = device_mmap_top.take() else {
                     return Err(StarryError::BadState);
                 };
+                if let Ok(device) = &device_mmap {
+                    mapping_flags |= device_mapping_attributes(device);
+                }
                 match device_mmap {
                     Ok(DeviceMmap::Physical(mut range, retain)) => {
-                        mapping_flags |= MappingFlags::UNCACHED;
                         range.start = range
                             .start
                             .checked_add(offset)
@@ -497,7 +509,6 @@ pub fn sys_mmap(
                         }
                     }
                     Ok(DeviceMmap::PhysicalResolved(range, retain)) => {
-                        mapping_flags |= MappingFlags::UNCACHED;
                         if range.is_empty() {
                             return Err(StarryError::InvalidInput);
                         }
@@ -586,12 +597,13 @@ pub fn sys_mmap(
                                     .entry()
                                     .downcast::<Device>()
                                     .map_err(|_| crate::StarryError::NoSuchDevice)?;
-                                match device.mmap(offset as u64, length as u64) {
+                                let mapping = device.mmap(offset as u64, length as u64);
+                                mapping_flags |= device_mapping_attributes(&mapping);
+                                match mapping {
                                     DeviceMmap::None => {
                                         return Err(crate::StarryError::NoSuchDevice);
                                     }
                                     DeviceMmap::Physical(range, retain) => {
-                                        mapping_flags |= MappingFlags::UNCACHED;
                                         if range.is_empty() {
                                             return Err(StarryError::InvalidInput);
                                         }
@@ -630,7 +642,6 @@ pub fn sys_mmap(
                                         }
                                     }
                                     DeviceMmap::PhysicalResolved(range, retain) => {
-                                        mapping_flags |= MappingFlags::UNCACHED;
                                         if range.is_empty() {
                                             return Err(StarryError::InvalidInput);
                                         }
@@ -1863,5 +1874,29 @@ mod tests {
     #[test]
     fn mmap_device_map_len_rules_hold() {
         assert!(super::mmap_device_map_len_rules_hold_for_test());
+    }
+
+    #[cfg(feature = "rknpu")]
+    #[test]
+    fn mmap_gem_offsets_preserve_dma_heap_memory_type() {
+        use ax_memory_addr::PhysAddrRange;
+
+        use super::*;
+        let range = PhysAddrRange::from_start_size(0x1000.into(), PAGE_SIZE_4K);
+        for (direct, resolved, expected) in [
+            (
+                DeviceMmap::Physical(range, None),
+                DeviceMmap::PhysicalResolvedPageCapped(range, None),
+                MappingFlags::UNCACHED,
+            ),
+            (
+                DeviceMmap::PhysicalCached(range, None),
+                DeviceMmap::PhysicalCachedResolvedPageCapped(range, None),
+                MappingFlags::empty(),
+            ),
+        ] {
+            assert_eq!(device_mapping_attributes(&direct), expected);
+            assert_eq!(device_mapping_attributes(&resolved), expected);
+        }
     }
 }

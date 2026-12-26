@@ -176,18 +176,12 @@ fn decode_rknpu_action(raw: u32) -> VfsResult<RknpuAction> {
 }
 
 /// Per-core hard-IRQ notification cells woken directly by `rknpu_irq_handler`.
-static NPU_IRQ_NOTIFY: [IrqWaitCell; RKNPU_MAX_CORES] = [
-    IrqWaitCell::new(),
-    IrqWaitCell::new(),
-    IrqWaitCell::new(),
-];
+static NPU_IRQ_NOTIFY: [IrqWaitCell; RKNPU_MAX_CORES] =
+    [IrqWaitCell::new(), IrqWaitCell::new(), IrqWaitCell::new()];
 /// Latched raw `PC_INTERRUPT_STATUS` bits captured in hard-IRQ context before
 /// clearing hardware `PC_INTERRUPT_CLEAR`.
-static NPU_IRQ_STATUS: [AtomicU32; RKNPU_MAX_CORES] = [
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-];
+static NPU_IRQ_STATUS: [AtomicU32; RKNPU_MAX_CORES] =
+    [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
 /// Whether hard-IRQ completion handling is active for each hardware core.
 static NPU_IRQ_ENABLED: [AtomicBool; RKNPU_MAX_CORES] = [
     AtomicBool::new(false),
@@ -195,11 +189,8 @@ static NPU_IRQ_ENABLED: [AtomicBool; RKNPU_MAX_CORES] = [
     AtomicBool::new(false),
 ];
 /// Cumulative interrupts acknowledged by the RKNPU ISR per core.
-static NPU_IRQ_COUNT: [AtomicU64; RKNPU_MAX_CORES] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+static NPU_IRQ_COUNT: [AtomicU64; RKNPU_MAX_CORES] =
+    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 /// Whether the scheduler WaitQueue wakeup hook has been registered on `rknpu`.
 static NPU_SCHED_WAKER_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// Per-bucket task-context wait queues for contending streams waiting to
@@ -238,7 +229,10 @@ pub(crate) fn format_rknpu_proc_status(
 ) -> alloc::string::String {
     let snap = telemetry.unwrap_or_default();
     let mut out = alloc::format!(
-        "available: {}\nquarantined: {}\nsched_waker_registered: {}\ncore0_irq_enabled: {}\ncore0_irq_count: {}\ncore1_irq_enabled: {}\ncore1_irq_count: {}\ncore2_irq_enabled: {}\ncore2_irq_count: {}\nsubmit_total: {}\nsubmit_ok: {}\nwait_contentions: {}\nwait_ns_total: {}\ntimeout_recoveries: {}\n",
+        "available: {}\nquarantined: {}\nsched_waker_registered: {}\ncore0_irq_enabled: \
+         {}\ncore0_irq_count: {}\ncore1_irq_enabled: {}\ncore1_irq_count: {}\ncore2_irq_enabled: \
+         {}\ncore2_irq_count: {}\nsubmit_total: {}\nsubmit_ok: {}\nwait_contentions: \
+         {}\nwait_ns_total: {}\ntimeout_recoveries: {}\n",
         available,
         snap.quarantined,
         irq_stats.sched_waker_registered,
@@ -259,7 +253,8 @@ pub(crate) fn format_rknpu_proc_status(
         let _ = core::fmt::write(
             &mut out,
             format_args!(
-                "opp_available: true\nopp_hz: {}\nopp_uv: {}\nopp_sram_rm: {}\nopp_max_hz: {}\nopp_seq: {}\nopp_flags: {:#x}\npower_suspended: {}\n",
+                "opp_available: true\nopp_hz: {}\nopp_uv: {}\nopp_sram_rm: {}\nopp_max_hz: \
+                 {}\nopp_seq: {}\nopp_flags: {:#x}\npower_suspended: {}\n",
                 opp.hz, opp.uv, opp.read_margin, opp.max_hz, opp.seq, opp.flags, suspended
             ),
         );
@@ -1005,9 +1000,7 @@ impl Card1File {
     }
 
     fn find_cpu_range(&self, address: u64, offset: u64, length: u64) -> Option<u32> {
-        self.handles
-            .lock()
-            .find_cpu_range(address, offset, length)
+        self.handles.lock().find_cpu_range(address, offset, length)
     }
 
     fn submit_task_span(
@@ -1865,7 +1858,10 @@ impl ExportedGemBuffer {
     }
 
     pub(crate) fn sync(&self, flags: u64) -> StarryResult<()> {
-        let adapter = self.sync_ops.as_ref().map(|ops| GemSyncAdapter(ops.clone()));
+        let adapter = self
+            .sync_ops
+            .as_ref()
+            .map(|ops| GemSyncAdapter(ops.clone()));
         let sync_ref: Option<&dyn DmaCacheSync> = adapter.as_ref().map(|a| a as &dyn DmaCacheSync);
         validate_and_sync_dmabuf(flags, self.range.size(), sync_ref)
     }
@@ -1880,7 +1876,7 @@ impl ExportedGemBuffer {
         // Only truly DMA-coherent / uncached backings (`sync_ops.is_none()`, e.g.
         // a re-exported `DmaBufFile`) use `DeviceMmap::Physical`.
         let anchor = Some(self.retainer.clone());
-        if self.sync_ops.is_some() || matches!(self.cache_policy, GemCachePolicy::Cacheable) {
+        if self.dma_coherency() == DmaCoherencyKind::Cached {
             DeviceMmap::PhysicalCached(self.range, anchor)
         } else {
             DeviceMmap::Physical(self.range, anchor)
@@ -1892,11 +1888,11 @@ impl ExportedGemBuffer {
     /// selector offset to the physical address a second time.
     fn device_mmap_kind_resolved(&self) -> DeviceMmap {
         let anchor = Some(self.retainer.clone());
-        match self.cache_policy {
-            GemCachePolicy::Cacheable => {
+        match self.dma_coherency() {
+            DmaCoherencyKind::Cached => {
                 DeviceMmap::PhysicalCachedResolvedPageCapped(self.range, anchor)
             }
-            GemCachePolicy::NonCacheable | GemCachePolicy::WriteCombine => {
+            DmaCoherencyKind::Coherent => {
                 DeviceMmap::PhysicalResolvedPageCapped(self.range, anchor)
             }
         }
@@ -1917,7 +1913,7 @@ impl ContiguousDmaBuf for ExportedGemBuffer {
     }
 
     fn dma_coherency(&self) -> DmaCoherencyKind {
-        if self.sync_ops.is_some() {
+        if self.sync_ops.is_some() || matches!(self.cache_policy, GemCachePolicy::Cacheable) {
             DmaCoherencyKind::Cached
         } else {
             DmaCoherencyKind::Coherent
@@ -2741,10 +2737,7 @@ mod tests {
             Some(201 | 202)
         ));
         assert_eq!(table.remove(dup_1), Ok(201));
-        assert_eq!(
-            table.find_cpu_range(0x4000_0100, 0x100, 0x400),
-            Some(202)
-        );
+        assert_eq!(table.find_cpu_range(0x4000_0100, 0x100, 0x400), Some(202));
 
         let outer = table.insert(301, 0x5000_0000, 0x8000).unwrap();
         let _inner = table.insert(302, 0x5000_2000, 0x1000).unwrap();
@@ -2951,7 +2944,10 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("READ_NPU_OPP blocked on held operation lock");
         assert!(matches!(res, Ok(0)));
-        assert_eq!(copied.as_slice(), bytemuck::bytes_of(&encode_opp_state(sample)));
+        assert_eq!(
+            copied.as_slice(),
+            bytemuck::bytes_of(&encode_opp_state(sample))
+        );
         drop(held);
         worker.join().unwrap();
 
@@ -3157,6 +3153,9 @@ mod tests {
                 owned_like.device_mmap_kind(),
                 DeviceMmap::PhysicalCached(actual, Some(_)) if actual == range
             ));
+            assert!(
+                matches!(owned_like.device_mmap_kind_resolved(), DeviceMmap::PhysicalCachedResolvedPageCapped(actual, Some(_)) if actual == range)
+            );
         }
 
         let coherent_export = ExportedGemBuffer::with_sync(
@@ -3166,6 +3165,10 @@ mod tests {
             None,
             Arc::new(()),
         );
+        assert!(matches!(
+            coherent_export.device_mmap_kind_resolved(),
+            DeviceMmap::PhysicalResolvedPageCapped(actual, Some(_)) if actual == range
+        ));
         assert!(matches!(
             coherent_export.device_mmap_kind(),
             DeviceMmap::Physical(actual, Some(_)) if actual == range
