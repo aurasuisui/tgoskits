@@ -672,11 +672,38 @@ mod tests {
         assert_eq!(snap.dmabuf_length, 8192);
         assert!(snap.planes.is_empty(), "DMABUF must detach on DQBUF");
 
+        // A bad length must not attach, consume a slot, or replace its metadata.
+        for invalid in [1024, 8193] {
+            assert_eq!(
+                pool.qbuf_dmabuf_with_length(1, 100, invalid),
+                Err(V4l2Error::InvalidArgument)
+            );
+            let empty = pool.buffer_snapshot(1).unwrap();
+            assert!(empty.planes.is_empty());
+            assert_eq!(empty.dmabuf_fd, None);
+            assert_eq!(empty.dmabuf_length, 4096);
+            assert_eq!(detached.load(Ordering::SeqCst), 1);
+        }
+        for (declared, expected) in [(0, 8192), (4096, 4096), (8192, 8192)] {
+            assert_eq!(pool.qbuf_dmabuf_with_length(1, 100, declared), Ok(expected));
+            assert_eq!(pool.buffer_snapshot(1).unwrap().dmabuf_length, expected);
+            let mut lease = pool.acquire();
+            let mut frame = lease.try_acquire().unwrap();
+            assert_eq!(frame.as_mut_slice().len(), expected as usize);
+            frame.commit(expected);
+            assert_eq!(pool.dqbuf(), Ok(1));
+            let done = pool.buffer_snapshot(1).unwrap();
+            assert_eq!(done.dmabuf_length, expected);
+            assert_eq!(done.bytesused, expected);
+            assert!(done.planes.is_empty());
+        }
+        assert_eq!(detached.load(Ordering::SeqCst), 4);
+
         // Re-queueing and calling streamoff must also detach pending DMABUF cleanly
         // and restore `dmabuf_length` to `plane_size` for subsequent QUERYBUF calls.
         assert_eq!(pool.qbuf_dmabuf(1, 100), Ok(8192));
         pool.streamoff();
-        assert_eq!(detached.load(Ordering::SeqCst), 2);
+        assert_eq!(detached.load(Ordering::SeqCst), 5);
         let post_stop = pool.buffer_snapshot(1).unwrap();
         assert_eq!(post_stop.dmabuf_fd, None);
         assert_eq!(post_stop.dmabuf_length, 4096);

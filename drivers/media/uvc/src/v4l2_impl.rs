@@ -407,7 +407,9 @@ impl<H: UvcHandle, M: VbMemOps + 'static> IoctlOps for UvcDevice<H, M> {
             Memory::DMABUF => {
                 // SAFETY: `buf.memory == Memory::DMABUF`, so `m.fd` is active.
                 let fd = unsafe { buf.m.fd };
-                let length = self.pool.qbuf_dmabuf(buf.index, fd)?;
+                let length = self
+                    .pool
+                    .qbuf_dmabuf_with_length(buf.index, fd, buf.length)?;
                 buf.length = length;
             }
             _ => return Err(V4l2Error::InvalidArgument),

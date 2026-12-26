@@ -337,6 +337,16 @@ impl<M: VbMemOps> VbPool<M> {
     }
 
     pub fn qbuf_dmabuf(&self, index: u32, fd: i32) -> Result<u32, V4l2Error> {
+        self.qbuf_dmabuf_with_length(index, fd, 0)
+    }
+
+    /// Queue a single-plane DMA-BUF. A zero length requests the full backing.
+    pub fn qbuf_dmabuf_with_length(
+        &self,
+        index: u32,
+        fd: i32,
+        declared: u32,
+    ) -> Result<u32, V4l2Error> {
         if !self.allocator.supports_dmabuf() {
             return Err(V4l2Error::InvalidArgument);
         }
@@ -358,7 +368,21 @@ impl<M: VbMemOps> VbPool<M> {
             (inner.plane_size, inner.generation)
         };
 
-        let plane = self.allocator.attach_dmabuf(fd, min_size)?;
+        // Only a zero declaration opts into the whole object. Ask the allocator
+        // to check capacity before pinning it, then bound the writable lease
+        // and the metadata returned by QUERYBUF and DQBUF to the same length.
+        if declared != 0 && declared < min_size {
+            return Err(V4l2Error::InvalidArgument);
+        }
+        let required = min_size.max(declared);
+        let mut plane = self.allocator.attach_dmabuf(fd, required)?;
+        if plane.length < required {
+            self.allocator.detach_dmabuf(&plane);
+            return Err(V4l2Error::InvalidArgument);
+        }
+        if declared != 0 {
+            plane.length = declared;
+        }
         let length = plane.length;
 
         let mut inner = self.state.lock();
