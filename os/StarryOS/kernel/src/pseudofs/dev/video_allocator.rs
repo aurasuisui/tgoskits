@@ -753,8 +753,7 @@ mod tests {
         unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
     }
 
-    #[test]
-    fn contiguous_video_allocator_exports_cached_dmabuf_flushes_on_commit_and_attaches_external() {
+    fn test_allocator() -> (ContiguousVideoAllocator, &'static VideoTestDma) {
         let op = Box::leak(Box::new(VideoTestDma {
             cleaned: AtomicUsize::new(0),
             invalidated: AtomicUsize::new(0),
@@ -768,7 +767,22 @@ mod tests {
             ),
             op,
         );
-        let alloc = ContiguousVideoAllocator::with_device(device);
+        (ContiguousVideoAllocator::with_device(device), op)
+    }
+
+    impl V4l2DmaBufFile {
+        pub(crate) fn for_mmap_test(flags: u32) -> Arc<dyn FileLike> {
+            let (alloc, _) = test_allocator();
+            let planes = alloc.alloc(&[PAGE_SIZE_4K as u32]).unwrap();
+            let file = alloc.build_exported_file(&planes[0], flags).unwrap();
+            alloc.release(&planes);
+            file
+        }
+    }
+
+    #[test]
+    fn contiguous_video_allocator_exports_cached_dmabuf_flushes_on_commit_and_attaches_external() {
+        let (alloc, op) = test_allocator();
         assert!(alloc.supports_dmabuf());
 
         // 1. Allocate DMA32 contiguous buffer -> initial zero-fill cleaned.
@@ -966,20 +980,7 @@ mod tests {
 
     #[test]
     fn contiguous_video_allocator_assigns_disjoint_reclaimable_u32_checked_offsets() {
-        let op = Box::leak(Box::new(VideoTestDma {
-            cleaned: AtomicUsize::new(0),
-            invalidated: AtomicUsize::new(0),
-            deallocs: AtomicUsize::new(0),
-        }));
-        let device = DeviceDma::new(
-            dma_api::DmaDeviceInfo::new(
-                dma_api::DmaDomainId::Direct,
-                dma_api::DmaCoherency::NonCoherent,
-                dma_api::DmaConstraints::new(u32::MAX as u64),
-            ),
-            op,
-        );
-        let alloc = ContiguousVideoAllocator::with_device(device);
+        let (alloc, _) = test_allocator();
 
         // Oversized u32 size that would wrap on 4K align is rejected cleanly.
         assert_eq!(alloc.alloc(&[0]).err(), Some(V4l2Error::InvalidArgument));

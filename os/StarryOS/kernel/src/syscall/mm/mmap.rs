@@ -94,12 +94,16 @@ fn reported_mapping_flags_from_prot(value: MmapProt) -> MappingFlags {
 /// with `EACCES`.  Anonymous and private COW mappings may acquire any ordinary
 /// user permission later; shared file mappings may acquire write permission
 /// only when the file was opened writable.  Linear device mappings keep their
-/// driver-selected envelope unchanged.
+/// driver-selected envelope unless a DMA-BUF supplies explicit fd rights.
 fn maximum_mapping_flags_for_backend(
     backend: &MappingOperation,
     current: MappingFlags,
+    shared_dma_buf: Option<MappingFlags>,
 ) -> MappingFlags {
-    backend.maximum_mapping_flags(current)
+    match shared_dma_buf {
+        Some(rights) => rights | (current & MappingFlags::UNCACHED),
+        None => backend.maximum_mapping_flags(current),
+    }
 }
 
 fn checked_align_up(value: usize, alignment: usize) -> StarryResult<usize> {
@@ -219,6 +223,22 @@ fn dma_buf_mmap_rights(
     Ok(maximum)
 }
 
+fn dma_buf_file_rights(
+    file: Option<&Arc<dyn crate::file::FileLike>>,
+    map_type: MmapFlags,
+    prot: MmapProt,
+) -> StarryResult<Option<MappingFlags>> {
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    if crate::file::dmabuf::file_as_contiguous_dmabuf(file.clone()).is_none() {
+        return Ok(None);
+    }
+    let rights = dma_buf_mmap_rights(file.open_flags(), map_type, prot)?;
+    // MAP_PRIVATE takes its final envelope from the COW backend.
+    Ok((map_type == MmapFlags::SHARED).then_some(rights))
+}
+
 pub fn sys_mmap(
     current: &crate::task::UserTaskRef,
     addr: usize,
@@ -323,11 +343,7 @@ pub fn sys_mmap(
     // Check the pinned file before probing a device or replacing a MAP_FIXED
     // range. DMA-BUF exporters carry a real O_ACCMODE. Unrelated anonymous
     // device files (e.g. perf rings) use their own access contracts.
-    let dma_buf_rights = file
-        .as_ref()
-        .filter(|file| crate::file::dmabuf::file_as_contiguous_dmabuf(Arc::clone(file)).is_some())
-        .map(|file| dma_buf_mmap_rights(file.open_flags(), map_type, permission_flags))
-        .transpose()?;
+    let dma_buf_rights = dma_buf_file_rights(file.as_ref(), map_type, permission_flags)?;
     // Only probe `device_mmap` for MAP_SHARED. MAP_PRIVATE always maps
     // through the file_mmap/CoW path below and never consumes this result, so
     // calling it would be wasted work — and for fds whose `device_mmap` has
@@ -821,12 +837,8 @@ pub fn sys_mmap(
         map_flags.contains(MmapFlags::FIXED) && !map_flags.contains(MmapFlags::FIXED_NOREPLACE);
     // mprotect checks this immutable VMA envelope before editing any PTE.
     // Preserve device attributes while bounding access by the exporting fd.
-    let maximum_mapping_flags = match dma_buf_rights {
-        Some(rights) if map_type == MmapFlags::SHARED => {
-            rights | (mapping_flags & MappingFlags::UNCACHED)
-        }
-        _ => maximum_mapping_flags_for_backend(&backend, mapping_flags),
-    };
+    let maximum_mapping_flags =
+        maximum_mapping_flags_for_backend(&backend, mapping_flags, dma_buf_rights);
     let permissions = crate::mm::MappingPermissions {
         current: mapping_flags,
         reported: reported_mapping_flags,
@@ -1908,10 +1920,62 @@ fn mmap_device_map_len_rules_hold_for_test() -> bool {
     true
 }
 
+// Page tables require the kernel test runtime. Use an allocated page so
+// this checks the real VMA replacement and mprotect paths without a camera.
+#[cfg(all(test, axtest))]
+#[axtest::axtest]
+fn mmap_dma_buf_denial_preserves_vma_and_page() {
+    use crate::mm::{AddrSpace, MappingPermissions};
+
+    let start = VirtAddr::from(0x6900_0000);
+    let mut space = AddrSpace::new_empty(start, PAGE_SIZE_4K * 2).unwrap();
+    let install = |space: &mut AddrSpace, flags: MmapFlags, prot: MmapProt| {
+        let rights = dma_buf_mmap_rights(O_RDONLY, flags & MmapFlags::TYPE, prot)?;
+        let backend = MappingOperation::new_alloc(start, PAGE_SIZE_4K, "[dma-buf-test]");
+        let current = MappingFlags::from(prot);
+        let maximum = maximum_mapping_flags_for_backend(&backend, current, Some(rights));
+        space.map_with_permissions_replace(
+            start,
+            PAGE_SIZE_4K,
+            MappingPermissions {
+                current,
+                reported: reported_mapping_flags_from_prot(prot),
+                maximum,
+            },
+            true,
+            backend,
+            flags.contains(MmapFlags::FIXED),
+        )
+    };
+    install(&mut space, MmapFlags::SHARED, MmapProt::READ).unwrap();
+    let before = space.query_mapping(start).unwrap();
+    let epoch = space.vm_epoch();
+    assert!(matches!(
+        install(
+            &mut space,
+            MmapFlags::SHARED | MmapFlags::FIXED,
+            MmapProt::WRITE
+        ),
+        Err(StarryError::PermissionDenied)
+    ));
+    assert!(matches!(
+        space.protect_with_reported_flags(
+            start,
+            PAGE_SIZE_4K,
+            MappingFlags::from(MmapProt::WRITE),
+            reported_mapping_flags_from_prot(MmapProt::WRITE),
+        ),
+        Err(StarryError::PermissionDenied)
+    ));
+    assert_eq!(space.vm_epoch(), epoch);
+    assert_eq!(space.query_mapping(start), Some(before));
+    space.reset_uninstalled_for_loader().unwrap();
+}
+
 #[cfg(all(test, not(axtest)))]
 mod tests {
     #[test]
-    fn mmap_dma_buf_access_precedes_fixed_replacement_and_limits_mprotect() {
+    fn mmap_dma_buf_access_matrix_bounds_maximum_rights() {
         use super::*;
         for mode in [O_RDONLY, O_WRONLY, O_RDWR] {
             for kind in [MmapFlags::SHARED, MmapFlags::PRIVATE] {
@@ -1937,17 +2001,49 @@ mod tests {
                 }
             }
         }
+    }
 
-        // Model the caller's commit point with an existing VMA. Failed
-        // preflight cannot be used to build replacement permissions.
-        let mut old = MappingFlags::READ | MappingFlags::USER;
-        let original = old;
-        let fixed = MmapFlags::FIXED | MmapFlags::SHARED;
-        let result = dma_buf_mmap_rights(O_RDONLY, fixed & MmapFlags::TYPE, MmapProt::WRITE)
-            .map(|rights| old = rights);
-        assert!(matches!(result, Err(StarryError::PermissionDenied)));
-        assert_eq!(old, original);
-        assert!(!old.contains(MappingFlags::from(MmapProt::WRITE)));
+    #[cfg(feature = "uvc")]
+    #[test]
+    fn mmap_v4l2_export_preflight_bounds_the_shared_linear_backend() {
+        use super::*;
+        use crate::pseudofs::dev::video::V4l2DmaBufFile;
+
+        for mode in [O_RDONLY, O_WRONLY, O_RDWR] {
+            let file = V4l2DmaBufFile::for_mmap_test(mode | O_CLOEXEC);
+            let fixed = MmapFlags::SHARED | MmapFlags::FIXED;
+            for prot in [MmapProt::READ, MmapProt::WRITE] {
+                let shared = dma_buf_file_rights(Some(&file), fixed & MmapFlags::TYPE, prot);
+                if mode == O_WRONLY || (mode == O_RDONLY && prot.contains(MmapProt::WRITE)) {
+                    assert!(matches!(shared, Err(StarryError::PermissionDenied)));
+                } else {
+                    let rights = shared.unwrap();
+                    assert!(rights.is_some());
+                    let DeviceMmap::PhysicalCached(range, Some(anchor)) =
+                        file.device_mmap(0, PAGE_SIZE_4K as u64).unwrap()
+                    else {
+                        panic!("invalid V4L2 mapping");
+                    };
+                    let backend = MappingOperation::new_linear_anchored(
+                        VirtAddr::from(0x6900_0000),
+                        range.start,
+                        true,
+                        anchor,
+                    );
+                    let maximum = maximum_mapping_flags_for_backend(&backend, prot.into(), rights);
+                    assert!(maximum.contains(MappingFlags::from(prot)));
+                    assert_eq!(maximum.contains(MappingFlags::WRITE), mode == O_RDWR);
+                }
+                let private = dma_buf_file_rights(Some(&file), MmapFlags::PRIVATE, prot);
+                if mode == O_WRONLY {
+                    assert!(matches!(private, Err(StarryError::PermissionDenied)));
+                } else {
+                    assert!(private.unwrap().is_none());
+                    // Access is allowed, but there is no private COW backend.
+                    assert!(matches!(file.file_mmap(), Err(StarryError::NoSuchDevice)));
+                }
+            }
+        }
     }
 
     #[test]
