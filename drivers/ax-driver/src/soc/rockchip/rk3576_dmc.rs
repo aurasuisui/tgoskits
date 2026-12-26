@@ -25,6 +25,7 @@
 //!   `dmc.scaling=1` bootarg AND BL31 trained-rate intersection (`>= 2` DTB
 //!   OPPs matching `CLOCK_DESCRIBE_RATES(550)`) AND `vdd_logic_s0 >= 750 mV`
 //!   AND trusted software selectors on both rails. Never writes `DCDC_REG7`.
+//!   No user writes before the RK3576 background limits worker runs its first tick.
 
 #![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 
@@ -50,7 +51,9 @@ use rdrive::probe::{
     OnProbeError,
     fdt::{Fdt, NodeType},
 };
-use rockchip_soc::rk3576::dmc::{AdvertisedRates, DmcError, DmcHardware, Rk3576DmcController};
+use rockchip_soc::rk3576::dmc::{
+    AdvertisedRates, DmcError, DmcHardware, DmcScalingMode, Rk3576DmcController,
+};
 #[cfg(target_arch = "aarch64")]
 use rockchip_soc::rk3576::{
     cpufreq_opp::OtpOppInfo,
@@ -205,15 +208,33 @@ fn is_rk3576_root_compatible(compat: &str) -> bool {
 pub(crate) struct DmcRuntime<H: DmcHardware> {
     ctrl: Rk3576DmcController,
     hw: H,
+    // A DMC-only build, missing CPU driver or failed governor startup must
+    // never expose active scaling without periodic thermal supervision.
+    supervised: bool,
 }
 
 impl<H: DmcHardware> DmcRuntime<H> {
     pub(crate) fn new(ctrl: Rk3576DmcController, hw: H) -> Self {
-        Self { ctrl, hw }
+        Self {
+            ctrl,
+            hw,
+            supervised: false,
+        }
     }
 
     pub(crate) fn snapshot(&mut self, temp_mc: Option<i32>) -> DmcSnapshot {
-        to_public_snapshot(self.ctrl.snapshot(&mut self.hw, temp_mc))
+        let mut snap = self.ctrl.snapshot(&mut self.hw, temp_mc);
+        if !self.supervised {
+            snap.mode = DmcScalingMode::ReadOnlyStageA;
+        }
+        to_public_snapshot(snap)
+    }
+
+    #[cfg(any(test, feature = "rk3576-cpufreq"))]
+    fn thermal_tick(&mut self, temp_mc: Option<i32>) -> Result<(), DmcError> {
+        self.ctrl.thermal_tick(temp_mc, &mut self.hw)?;
+        self.supervised = self.ctrl.mode() == DmcScalingMode::ActiveStageB;
+        Ok(())
     }
 
     pub(crate) fn set_frequency(
@@ -221,6 +242,9 @@ impl<H: DmcHardware> DmcRuntime<H> {
         hz: u64,
         temp_mc: Option<i32>,
     ) -> Result<(), DmcControlError> {
+        if !self.supervised {
+            return Err(DmcControlError::ReadOnly);
+        }
         self.ctrl
             .set_frequency(hz, temp_mc, &mut self.hw)
             .map_err(map_dmc_error)
@@ -526,8 +550,8 @@ fn probe_dmc(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             return Err(OnProbeError::other("rk3576-dmc failed to publish state"));
         }
         info!(
-            "rk3576-dmc: initialized mode={} scmi_rate={boot_hz} Hz sip_ver={sip_version:?} \
-             sip_rate={sip_rate:?} ddr_active_uv={:?} logic_active_uv={:?}",
+            "rk3576-dmc: initialized eligible_mode={} scmi_rate={boot_hz} Hz \
+             sip_ver={sip_version:?} sip_rate={sip_rate:?} ddr_active_uv={:?} logic_active_uv={:?}",
             mode.as_str(),
             ddr_status.active_uv(Rk806Buck::Buck10),
             logic_status.active_uv(Rk806Buck::Buck7)
@@ -550,6 +574,21 @@ pub fn is_present() -> bool {
 #[cfg(not(target_arch = "aarch64"))]
 pub fn is_present() -> bool {
     false
+}
+
+/// Called only from the host worker's periodic limits pass. No sysfs access
+/// or successful CPU transition is required. Keep failures local to DMC.
+#[cfg(all(target_arch = "aarch64", feature = "rk3576-cpufreq"))]
+pub(crate) fn poll_thermal_limits() {
+    DMC_SLOT.with_mut(|rt| {
+        if rt.ctrl.mode() != DmcScalingMode::ActiveStageB || rt.ctrl.is_faulted() {
+            return;
+        }
+        let temp_mc = thermal::temperature_mc(DDR_TSADC_CHANNEL).ok();
+        if let Err(err) = rt.thermal_tick(temp_mc) {
+            warn!("rk3576-dmc: thermal supervision failed: {err:?}");
+        }
+    });
 }
 
 /// Read a fresh DMC telemetry snapshot (live clock, rails, and `ddr-thermal`).
@@ -751,6 +790,8 @@ mod tests {
                 logic_uv: 750_000,
             },
         );
+        rt_a.thermal_tick(Some(86_000)).unwrap();
+        assert_eq!(rt_a.hw.hz, 1_560_000_000);
         let snap = rt_a.snapshot(Some(42_000));
         assert_eq!(snap.scaling_mode, "read-only");
         assert_eq!(snap.governor, "readonly");
@@ -779,12 +820,26 @@ mod tests {
                 logic_uv: 750_000,
             },
         );
+        assert_eq!(rt_b.snapshot(Some(42_000)).scaling_mode, "read-only");
+        assert_eq!(
+            rt_b.set_frequency(2_736_000_000, Some(42_000)),
+            Err(DmcControlError::ReadOnly)
+        );
+        rt_b.thermal_tick(Some(42_000)).unwrap();
         rt_b.set_frequency(2_736_000_000, Some(42_000)).unwrap();
         let snap_b = rt_b.snapshot(Some(42_000));
         assert_eq!(snap_b.scaling_mode, "active");
         assert_eq!(snap_b.governor, "userspace");
         assert_eq!(snap_b.cur_freq_hz, 2_736_000_000);
         assert_eq!(snap_b.vdd_ddr_uv, 825_000);
+        // Reading a hot snapshot never controls the hardware.
+        let hot = rt_b.snapshot(Some(86_000));
+        assert_eq!(
+            (hot.cur_freq_hz, rt_b.hw.hz),
+            (2_736_000_000, 2_736_000_000)
+        );
+        rt_b.thermal_tick(Some(86_000)).unwrap();
+        assert_eq!(rt_b.hw.hz, 528_000_000);
         assert_eq!(
             rt_b.set_frequency(1_068_000_000, Some(42_000)),
             Err(DmcControlError::InvalidFrequency)

@@ -537,7 +537,8 @@ impl Rk3576DmcController {
     /// 1. `scaling_requested` is `true` (`dmc.scaling=1` bootarg),
     /// 2. Both DDR and logic rails are enabled with a confirmed active selector,
     /// 3. `boot_logic_uv >= MIN_SAFE_VDD_LOGIC_UV`,
-    /// 4. BL31 advertised at least 2 DTB OPPs AND `boot_hz` matches one of them.
+    /// 4. BL31 advertised at least 2 DTB OPPs including the boot rate and
+    ///    at least one safe target for the most restrictive thermal cap.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         table: DmcOppTable,
@@ -554,6 +555,9 @@ impl Rk3576DmcController {
             && rails_trusted
             && boot_logic_uv >= MIN_SAFE_VDD_LOGIC_UV
             && intersected.len() >= 2
+            && intersected
+                .iter()
+                .any(|o| o.frequency_hz <= DMC_THERMAL_SEVERE_CAP_HZ)
             && intersected.iter().any(|o| o.frequency_hz == boot_hz);
 
         let (mode, admitted_opps) = if stage_b_eligible {
@@ -591,18 +595,11 @@ impl Rk3576DmcController {
         let Some(cap_hz) = self.thermal.max_frequency_hz() else {
             return self.admitted_opps.clone();
         };
-        let mut filtered: Vec<DmcOpp> = self
-            .admitted_opps
+        self.admitted_opps
             .iter()
             .copied()
             .filter(|opp| opp.frequency_hz <= cap_hz)
-            .collect();
-        if filtered.is_empty()
-            && let Some(&lowest) = self.admitted_opps.first()
-        {
-            filtered.push(lowest);
-        }
-        filtered
+            .collect()
     }
 
     /// Build a live telemetry snapshot (reads current rails/clock when possible).
@@ -624,8 +621,8 @@ impl Rk3576DmcController {
         }
         let eff = self.effective_opps();
         let avail: Vec<u64> = eff.iter().map(|o| o.frequency_hz).collect();
-        let min_freq_hz = avail.first().copied().unwrap_or(self.current_hz);
-        let max_freq_hz = avail.last().copied().unwrap_or(self.current_hz);
+        let min_freq_hz = avail.first().copied().unwrap_or_default();
+        let max_freq_hz = avail.last().copied().unwrap_or_default();
         DmcSnapshot {
             cur_freq_hz: self.current_hz,
             available_frequencies_hz: avail,
@@ -642,6 +639,19 @@ impl Rk3576DmcController {
         }
     }
 
+    /// Enforce cooling independently of userspace requests. A tick can only
+    /// hold or lower the clock. In Stage A even a sensor outage is read-only.
+    pub fn thermal_tick<H: DmcHardware>(
+        &mut self,
+        temp_mc: Option<i32>,
+        hw: &mut H,
+    ) -> Result<(), DmcError> {
+        if self.mode == DmcScalingMode::ReadOnlyStageA {
+            return Ok(());
+        }
+        self.update_target(None, temp_mc, hw)
+    }
+
     /// Perform a Stage-B transactional DDR frequency transition.
     ///
     /// - Rejects in Stage-A read-only mode with [`DmcError::ReadOnlyMode`].
@@ -655,6 +665,15 @@ impl Rk3576DmcController {
         temp_mc: Option<i32>,
         hw: &mut H,
     ) -> Result<(), DmcError> {
+        self.update_target(Some(target_hz), temp_mc, hw)
+    }
+
+    fn update_target<H: DmcHardware>(
+        &mut self,
+        request: Option<u64>,
+        temp_mc: Option<i32>,
+        hw: &mut H,
+    ) -> Result<(), DmcError> {
         if self.mode != DmcScalingMode::ActiveStageB {
             return Err(DmcError::ReadOnlyMode);
         }
@@ -663,13 +682,31 @@ impl Rk3576DmcController {
         }
         self.thermal.update(temp_mc);
 
-        let eff = self.effective_opps();
-        let opp = eff
+        let cap = self.thermal.max_frequency_hz().unwrap_or(u64::MAX);
+        self.current_hz = hw.get_rate_hz().inspect_err(|_| self.faulted = true)?;
+        if !self
+            .admitted_opps
             .iter()
+            .any(|opp| opp.frequency_hz == self.current_hz)
+        {
+            self.faulted = true;
+            return Err(DmcError::OppUnavailable);
+        }
+        let opp = self
+            .admitted_opps
+            .iter()
+            .rev()
             .copied()
-            .find(|o| o.frequency_hz == target_hz)
+            .find(|opp| {
+                opp.frequency_hz <= cap
+                    && match request {
+                        Some(hz) => opp.frequency_hz == hz,
+                        None => opp.frequency_hz <= self.current_hz,
+                    }
+            })
             .ok_or(DmcError::OppUnavailable)?;
-
+        let target_hz = opp.frequency_hz;
+        let downshift = target_hz < self.current_hz;
         let required_logic = self.table.required_logic_uv(&opp);
         self.verify_rails(hw, required_logic)?;
         let target_ddr_uv = self
@@ -693,7 +730,7 @@ impl Rk3576DmcController {
             self.apply_ddr_clock(target_hz, hw)?;
             self.verify_rails(hw, required_logic)?;
         }
-        if target_ddr_uv < self.current_ddr_uv {
+        if (request.is_some() || downshift) && target_ddr_uv < self.current_ddr_uv {
             self.apply_ddr_voltage(target_ddr_uv, hw)?;
         }
         Ok(())
@@ -928,10 +965,112 @@ mod tests {
         );
         let mut hw = MockDmcHw::new(1_560_000_000, 750_000, 750_000);
         assert_eq!(ctrl.mode(), DmcScalingMode::ReadOnlyStageA);
+        ctrl.thermal_tick(Some(86_000), &mut hw).unwrap();
+        ctrl.thermal_tick(None, &mut hw).unwrap();
+        assert_eq!(
+            ctrl.snapshot(&mut hw, Some(86_000)).cur_freq_hz,
+            1_560_000_000
+        );
         assert_eq!(
             ctrl.set_frequency(2_736_000_000, Some(40_000), &mut hw),
             Err(DmcError::ReadOnlyMode)
         );
+        assert!(hw.ops.is_empty());
+    }
+
+    #[test]
+    fn periodic_thermal_control_clamps_live_clock_without_a_userspace_write() {
+        let rates = [AdvertisedRates::Discrete(vec![
+            528_000_000,
+            1_560_000_000,
+            2_736_000_000,
+        ])];
+        for (temp, expected) in [(Some(86_000), 528_000_000), (None, 1_560_000_000)] {
+            let mut ctrl = Rk3576DmcController::new(
+                rock4d_dmc_table(),
+                &rates,
+                true,
+                true,
+                1_560_000_000,
+                750_000,
+                750_000,
+                None,
+            );
+            let mut hw = MockDmcHw::new(1_560_000_000, 750_000, 750_000);
+            ctrl.set_frequency(2_736_000_000, Some(40_000), &mut hw)
+                .unwrap();
+            hw.ops.clear();
+            let before = ctrl.snapshot(&mut hw, temp);
+            assert_eq!(
+                (before.cur_freq_hz, before.max_freq_hz),
+                (2_736_000_000, expected)
+            );
+            assert!(hw.ops.is_empty());
+            ctrl.thermal_tick(temp, &mut hw).unwrap();
+            let after = ctrl.snapshot(&mut hw, temp);
+            assert_eq!(after.cur_freq_hz, expected);
+            assert!(after.cur_freq_hz <= after.max_freq_hz);
+            assert!(
+                matches!(hw.ops.as_slice(), [DmcOp::SetClock(hz), DmcOp::SetDdrUv(uv)] if *hz == expected && *uv == hw.ddr_uv)
+            );
+            hw.ops.clear();
+            ctrl.thermal_tick(temp, &mut hw).unwrap();
+            ctrl.thermal_tick(Some(40_000), &mut hw).unwrap();
+            assert!(hw.ops.is_empty());
+        }
+    }
+
+    #[test]
+    fn thermal_downshift_readback_failure_never_reduces_voltage() {
+        let rates = [AdvertisedRates::Discrete(vec![528_000_000, 2_736_000_000])];
+        let mut ctrl = Rk3576DmcController::new(
+            rock4d_dmc_table(),
+            &rates,
+            true,
+            true,
+            2_736_000_000,
+            825_000,
+            750_000,
+            None,
+        );
+        let mut hw = MockDmcHw::new(2_736_000_000, 825_000, 750_000);
+        hw.mismatch_clock_on = Some(528_000_000);
+        assert!(matches!(
+            ctrl.thermal_tick(Some(86_000), &mut hw),
+            Err(DmcError::ClockReadbackMismatch { .. })
+        ));
+        assert_eq!(
+            ctrl.thermal_tick(None, &mut hw),
+            Err(DmcError::FaultedLatched)
+        );
+        assert_eq!(hw.ops, vec![DmcOp::SetClock(528_000_000)]);
+        assert_eq!(hw.ddr_uv, 825_000);
+    }
+
+    #[test]
+    fn stage_b_requires_at_least_one_opp_below_the_severe_cap() {
+        let rates = [AdvertisedRates::Discrete(vec![
+            1_560_000_000,
+            2_736_000_000,
+        ])];
+        let mut ctrl = Rk3576DmcController::new(
+            rock4d_dmc_table(),
+            &rates,
+            true,
+            true,
+            1_560_000_000,
+            750_000,
+            750_000,
+            None,
+        );
+        let mut hw = MockDmcHw::new(1_560_000_000, 750_000, 750_000);
+        assert_eq!(
+            ctrl.set_frequency(1_560_000_000, Some(86_000), &mut hw),
+            Err(DmcError::ReadOnlyMode)
+        );
+        let snap = ctrl.snapshot(&mut hw, Some(86_000));
+        assert_eq!(snap.mode, DmcScalingMode::ReadOnlyStageA);
+        assert!(snap.available_frequencies_hz.is_empty());
         assert!(hw.ops.is_empty());
     }
 

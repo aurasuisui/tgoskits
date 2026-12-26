@@ -920,6 +920,13 @@ fn busy_percent(delta_ns: u64, window_ns: u64) -> u64 {
     (delta_ns.saturating_mul(100) / window_ns.max(1)).min(100)
 }
 
+// A continuously replenished queue must yield to periodic thermal work.
+// The next pass starts immediately if there are requests left.
+const REQUESTS_PER_POLL: usize = 16;
+fn request_batch<T>(next: impl FnMut() -> Option<T>) -> impl Iterator<Item = T> {
+    core::iter::from_fn(next).take(REQUESTS_PER_POLL)
+}
+
 fn run_worker(device: Device, infos: Vec<DomainInfo>, initial: Governor) {
     let mut states: Vec<_> = infos
         .into_iter()
@@ -951,9 +958,7 @@ fn run_worker(device: Device, infos: Vec<DomainInfo>, initial: Governor) {
                 last_refresh_error = Some(error);
             }
         }
-        loop {
-            let request = REQUESTS.lock().pop_front();
-            let Some(request) = request else { break };
+        for request in request_batch(|| REQUESTS.lock().pop_front()) {
             handle_request(request, &device, &mut states, refresh);
         }
         let (samples, priming) = sample_load(&mut busy, &mut last_poll_ns);
@@ -1010,6 +1015,24 @@ mod tests {
         guest_performance_table, next_ondemand_frequency, normalized_performance, observe_window,
         parse_governor,
     };
+
+    #[test]
+    fn thermal_refresh_gets_another_turn_when_requests_are_replenished() {
+        let mut pending = super::VecDeque::from([0]);
+        let mut served = 0;
+        for value in super::request_batch(|| {
+            let v = pending.pop_front()?;
+            if v < super::REQUESTS_PER_POLL {
+                pending.push_back(v + 1);
+            }
+            Some(v)
+        }) {
+            assert_eq!(value, served);
+            served += 1;
+        }
+        assert_eq!(served, super::REQUESTS_PER_POLL);
+        assert_eq!(pending.pop_front(), Some(served));
+    }
 
     #[test]
     fn domain_policy_names_match_linux_sysfs() {

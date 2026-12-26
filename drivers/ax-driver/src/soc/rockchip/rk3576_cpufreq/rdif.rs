@@ -127,6 +127,10 @@ impl Interface for Rk3576CpuFreq {
     }
 
     fn refresh_limits(&mut self) -> Result<(), FrequencyError> {
+        // The shared axruntime worker calls this periodically even without
+        // CPU policy changes. Run DDR first so CPU recovery cannot skip it.
+        #[cfg(all(target_arch = "aarch64", feature = "rk3576-dmc"))]
+        crate::soc::dmc::poll_thermal_limits();
         super::refresh_limits()
     }
 }
