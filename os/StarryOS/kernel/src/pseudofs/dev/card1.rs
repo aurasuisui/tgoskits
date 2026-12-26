@@ -270,7 +270,8 @@ pub(crate) fn format_rknpu_proc_status(
     out
 }
 
-/// Renders the live `/proc/rknpu` diagnostic view without acquiring any lock.
+/// Renders `/proc/rknpu` without live I2C/SCMI hardware queries. IRQ and telemetry
+/// snapshots are lock-free; the cached OPP snapshot takes a short lock.
 pub(crate) fn render_rknpu_proc_status() -> alloc::string::String {
     format_rknpu_proc_status(
         rknpu::is_available(),
