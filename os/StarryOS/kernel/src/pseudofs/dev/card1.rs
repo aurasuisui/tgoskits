@@ -395,13 +395,58 @@ fn register_rknpu_irqs() -> [Option<IrqRegistration>; RKNPU_MAX_CORES] {
     registrations
 }
 
-struct Card1SubmitWaiter {
+/// One allocation-backed park queue per DRM open. The operation mutex
+/// serializes submitters; registrations and their thread handles stay local.
+#[derive(Default)]
+struct SubmitWaitState {
+    prefer_short_wait: bool,
+    park: WaitQueue,
+    completion_skip: AtomicU32,
+    handoff_skip: AtomicU32,
+}
+
+// Probe again every 16th eligible job after a miss. A hit keeps the fast
+// path enabled. These counters are advisory, not synchronization primitives.
+fn short_probe(
+    skip: &AtomicU32,
+    now: u64,
+    deadline: u64,
+    budget: u64,
+    mut clock: impl FnMut() -> u64,
+    ready: impl Fn() -> bool,
+) -> bool {
+    let remaining = skip.load(Ordering::Relaxed);
+    if remaining != 0 {
+        skip.store(remaining - 1, Ordering::Relaxed);
+        return false;
+    }
+    let end = now.saturating_add(budget).min(deadline);
+    // Also bound the number of iterations if a clock is stalled.
+    for _ in 0..64 {
+        if clock() >= end {
+            break;
+        }
+        if ready() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    skip.store(15, Ordering::Relaxed);
+    false
+}
+
+struct Card1SubmitWaiter<'a> {
+    state: &'a SubmitWaitState,
+    handoff_available: bool,
+
     irq_regs: [Option<IrqWaitRegistration>; RKNPU_MAX_CORES],
 }
 
-impl Card1SubmitWaiter {
-    const fn new() -> Self {
+impl<'a> Card1SubmitWaiter<'a> {
+    fn new(state: &'a SubmitWaitState) -> Self {
         Self {
+            state,
+            handoff_available: true,
             irq_regs: [None, None, None],
         }
     }
@@ -418,7 +463,7 @@ impl Card1SubmitWaiter {
     }
 }
 
-impl CoreCompletionWaiter for Card1SubmitWaiter {
+impl CoreCompletionWaiter for Card1SubmitWaiter<'_> {
     fn core_irq_enabled(&self, core_idx: usize) -> bool {
         NPU_IRQ_ENABLED
             .get(core_idx)
@@ -455,7 +500,7 @@ impl CoreCompletionWaiter for Card1SubmitWaiter {
         &mut self,
         inflight_mask: u32,
         deadline: SubmitDeadline,
-        _now_ns: u64,
+        now_ns: u64,
         wait_iters: u64,
     ) {
         let mut active_cores = [0usize; RKNPU_MAX_CORES];
@@ -478,6 +523,23 @@ impl CoreCompletionWaiter for Card1SubmitWaiter {
             } else {
                 crate::task::yield_now();
             }
+            return;
+        }
+
+        // Never read or clear the MMIO latch here. An IRQ racing a miss
+        // is still consumed by the pending/token handshake below.
+        if wait_iters == 1
+            && active_count == 1
+            && self.state.prefer_short_wait
+            && short_probe(
+                &self.state.completion_skip,
+                now_ns,
+                deadline.expires_at_ns(),
+                4_000,
+                ax_runtime::hal::time::monotonic_time_nanos,
+                || NPU_IRQ_STATUS[active_cores[0]].load(Ordering::Acquire) != 0,
+            )
+        {
             return;
         }
 
@@ -518,8 +580,7 @@ impl CoreCompletionWaiter for Card1SubmitWaiter {
         if !immediate && !occupied {
             let wake_deadline =
                 MonotonicDeadline::from_duration(Duration::from_nanos(deadline.expires_at_ns()));
-            let park = WaitQueue::new();
-            let _timed_out = park.wait_until_deadline(wake_deadline, || {
+            let _timed_out = self.state.park.wait_until_deadline(wake_deadline, || {
                 tokens[..active_count]
                     .iter()
                     .any(|token| token.as_ref().is_some_and(|tok| !tok.is_attached()))
@@ -547,7 +608,25 @@ impl CoreCompletionWaiter for Card1SubmitWaiter {
     }
 }
 
-impl SubmitWaiter for Card1SubmitWaiter {
+impl SubmitWaiter for Card1SubmitWaiter<'_> {
+    fn try_short_handoff(
+        &mut self,
+        deadline_ns: u64,
+        now_ns: u64,
+        ready: &dyn Fn() -> bool,
+    ) -> bool {
+        self.state.prefer_short_wait
+            && core::mem::take(&mut self.handoff_available)
+            && short_probe(
+                &self.state.handoff_skip,
+                now_ns,
+                deadline_ns,
+                2_000,
+                ax_runtime::hal::time::monotonic_time_nanos,
+                ready,
+            )
+    }
+
     fn wait_scheduler(
         &mut self,
         bucket: usize,
@@ -1027,6 +1106,7 @@ struct Card1File {
     /// particular, `MemDestroy` cannot free a buffer between submit validation
     /// and programming its DMA address.
     operation: Mutex<()>,
+    waits: SubmitWaitState,
 }
 
 const RKNPU_CORE_MASKS: [u32; 3] = [RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK];
@@ -1039,6 +1119,11 @@ impl Card1File {
             owner: GemOwner::default(),
             handles: Mutex::new(HandleTable::new()),
             operation: Mutex::new(()),
+            waits: SubmitWaitState {
+                prefer_short_wait: NPU_IRQ_ENABLED[0].load(Ordering::Acquire)
+                    && rknpu::preferred_irq_cpu(0).is_some(),
+                ..Default::default()
+            },
         }
     }
 
@@ -1259,7 +1344,7 @@ impl Card1File {
             }
         }
         let mut admission = rknpu::Admission::default();
-        let mut waiter = Card1SubmitWaiter::new();
+        let mut waiter = Card1SubmitWaiter::new(&self.waits);
         // SAFETY: CAP_SYS_RAWIO above authorizes physical-memory access. The
         // per-open operation mutex pins all owned GEM handles across validation,
         // submission and synchronous completion/recovery; tasks is a snapshot.
@@ -2966,6 +3051,104 @@ mod tests {
     }
 
     #[test]
+    fn bounded_probe_limits_time_and_iterations_and_rearms() {
+        let skip = AtomicU32::new(0);
+        let mut polls = 0;
+        assert!(!short_probe(
+            &skip,
+            20,
+            24,
+            100,
+            || {
+                polls += 1;
+                20 + polls
+            },
+            || false
+        ));
+        assert_eq!(polls, 4);
+        for _ in 0..15 {
+            assert!(!short_probe(&skip, 0, 5, 2, || panic!(), || panic!()));
+        }
+        assert!(short_probe(&skip, 0, 5, 2, || 1, || true));
+        assert_eq!(skip.load(Ordering::Relaxed), 0);
+        polls = 0;
+        assert!(!short_probe(
+            &skip,
+            0,
+            100,
+            4,
+            || {
+                polls += 1;
+                0
+            },
+            || false
+        ));
+        assert_eq!(polls, 64);
+        skip.store(0, Ordering::Relaxed);
+        assert!(!short_probe(&skip, 0, 100, 4, || 4, || panic!()));
+    }
+
+    #[test]
+    fn irq_during_probe_or_between_miss_and_registration_is_retained() {
+        extern crate std;
+        use std::{sync::Barrier, thread};
+        for race in [true, false] {
+            let count = AtomicU64::new(0);
+            let status = AtomicU32::new(0);
+            let cell = IrqWaitCell::new();
+            let barrier = Barrier::new(2);
+            let ready = || status.load(Ordering::Acquire) != 0;
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let _ = handle_rknpu_irq_event_with(Some(1), &count, &status, &cell);
+                    barrier.wait();
+                });
+                let publish = || {
+                    barrier.wait();
+                    barrier.wait();
+                };
+                let hit = short_probe(
+                    &AtomicU32::new(0),
+                    0,
+                    8,
+                    4,
+                    || {
+                        if race {
+                            publish();
+                        }
+                        1
+                    },
+                    ready,
+                );
+                assert_eq!(hit, race);
+                if !hit {
+                    publish();
+                }
+                assert!(cell.is_pending());
+                assert_eq!(status.swap(0, Ordering::AcqRel), 1);
+                assert_eq!(count.load(Ordering::Relaxed), 1);
+            });
+        }
+    }
+
+    #[test]
+    fn handoff_probe_is_once_per_submit_even_on_spurious_wake() {
+        let state = SubmitWaitState {
+            prefer_short_wait: true,
+            ..Default::default()
+        };
+        let mut waiter = Card1SubmitWaiter::new(&state);
+        // Skip this attempt, simulating a prior miss, without a HAL clock.
+        state.handoff_skip.store(2, Ordering::Relaxed);
+        for _ in 0..3 {
+            assert!(!waiter.try_short_handoff(2, 0, &|| panic!()));
+        }
+        assert_eq!(state.handoff_skip.load(Ordering::Relaxed), 1);
+        assert_eq!(state.completion_skip.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn irq_affinity_retries_only_failed_fixed_requests() {
         for (preferred, fail_fixed, fail_any, expected) in [
             (Some(4), false, false, alloc::vec![Some(4)]),
@@ -3031,7 +3214,8 @@ mod tests {
 
         // Verify Card1SubmitWaiter::take_irq_status atomic swap and bounds.
         NPU_IRQ_STATUS[2].store(0x300, Ordering::Release);
-        let mut waiter = Card1SubmitWaiter::new();
+        let state = SubmitWaitState::default();
+        let mut waiter = Card1SubmitWaiter::new(&state);
         assert_eq!(waiter.take_irq_status(2), 0x300);
         assert_eq!(waiter.take_irq_status(2), 0);
         assert_eq!(waiter.take_irq_status(RKNPU_MAX_CORES), 0);
@@ -3181,7 +3365,8 @@ mod tests {
         let prev = NPU_IRQ_ENABLED[core_idx].swap(true, Ordering::AcqRel);
         NPU_IRQ_STATUS[core_idx].store(0xc, Ordering::Release);
 
-        let mut waiter = Card1SubmitWaiter::new();
+        let state = SubmitWaitState::default();
+        let mut waiter = Card1SubmitWaiter::new(&state);
         assert!(waiter.core_irq_enabled(core_idx));
         assert!(!waiter.core_irq_enabled(RKNPU_MAX_CORES));
 

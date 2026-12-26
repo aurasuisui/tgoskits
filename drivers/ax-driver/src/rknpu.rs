@@ -105,6 +105,17 @@ pub trait SubmitWaiter: CoreCompletionWaiter {
         ready: &dyn Fn() -> bool,
     );
 
+    /// Optional, bounded head-of-line probe outside the scheduler lock.
+    /// A hit only retries admission; it never grants or removes a reservation.
+    fn try_short_handoff(
+        &mut self,
+        _deadline_ns: u64,
+        _now_ns: u64,
+        _ready: &dyn Fn() -> bool,
+    ) -> bool {
+        false
+    }
+
     /// Fallback wait invoked only when no scheduler waker is registered on the
     /// runtime (for polling callers or tests without a wait queue backend).
     fn wait_scheduler_fallback(&mut self, spin_iters: u64, elapsed_ns: u64) {
@@ -1053,7 +1064,7 @@ impl RknpuRuntime {
 
         let result = (|| -> Result<CoreLease<'a>, Error> {
             loop {
-                let (observed_seq, has_waker, now_ns, extra_wake) = {
+                let (observed_seq, has_waker, at_head, now_ns, extra_wake) = {
                     let mut sched = self.scheduler.lock();
                     let now = clock();
                     metrics.wait_ns = now.saturating_sub(wait_start_ns);
@@ -1101,6 +1112,8 @@ impl RknpuRuntime {
                     (
                         self.sched_seq[bucket].load(Ordering::Acquire),
                         sched.waker.is_some(),
+                        bucket != SCHED_BUCKET_MULTI
+                            && sched.waiters.front().is_some_and(|w| w.id == waiter_id),
                         now,
                         extra_wake,
                     )
@@ -1109,9 +1122,11 @@ impl RknpuRuntime {
                     waker.wake(buckets);
                 }
                 if has_waker {
-                    waiter.wait_scheduler(bucket, deadline_ns, now_ns, &|| {
-                        self.sched_seq[bucket].load(Ordering::Acquire) != observed_seq
-                    });
+                    let ready = || self.sched_seq[bucket].load(Ordering::Acquire) != observed_seq;
+                    if at_head && waiter.try_short_handoff(deadline_ns, now_ns, &ready) {
+                        continue;
+                    }
+                    waiter.wait_scheduler(bucket, deadline_ns, now_ns, &ready);
                 } else {
                     spin_iters = spin_iters.saturating_add(1);
                     waiter
