@@ -843,6 +843,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn adjacent_spi_routes_preserve_cluster_and_do_not_alias() {
+        let distributor = FakeDistributor::new();
+        let regs = distributor.regs();
+        let first = Affinity {
+            aff1: 1,
+            ..affinity(0)
+        };
+        let second = Affinity {
+            aff1: 1,
+            ..affinity(1)
+        };
+        regs.set_interrupt_route(279, Some(first)).unwrap();
+        regs.set_interrupt_route(280, Some(second)).unwrap();
+        assert_eq!(regs.IROUTER[247].get(), 0x100);
+        assert_eq!(regs.IROUTER[248].get(), 0x101);
+        assert_eq!(regs.get_interrupt_route(279), Some(first));
+        assert_eq!(regs.get_interrupt_route(280), Some(second));
+        regs.set_interrupt_route(279, None).unwrap();
+        assert_eq!(regs.get_interrupt_route(279), None);
+        assert_eq!(regs.get_interrupt_route(280), Some(second));
+    }
+
     /// The periodic guest-entry retarget must be free when the distributor
     /// already selects the CPU that is about to enter the guest.
     #[test]
