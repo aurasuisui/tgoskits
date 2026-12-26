@@ -67,7 +67,7 @@ use rockchip_soc::rk3576::{
 use super::rk806_i2c::{BuckStatus, Rk806Buck, Rk806Error};
 #[cfg(target_arch = "aarch64")]
 use crate::register::ProbeFdt;
-pub use crate::soc::{DmcControlError, DmcSnapshot};
+pub use crate::soc::{DmcControlError, DmcFirmwareRate, DmcSnapshot};
 #[cfg(target_arch = "aarch64")]
 use crate::soc::{
     rockchip::{
@@ -182,9 +182,17 @@ fn map_dmc_error(err: DmcError) -> DmcControlError {
     }
 }
 
-fn to_public_snapshot(snap: rockchip_soc::rk3576::dmc::DmcSnapshot) -> DmcSnapshot {
+fn to_public_snapshot(
+    snap: rockchip_soc::rk3576::dmc::DmcSnapshot,
+    firmware_rates: Option<Vec<DmcFirmwareRate>>,
+) -> DmcSnapshot {
     DmcSnapshot {
         cur_freq_hz: snap.cur_freq_hz,
+        cur_freq_valid: snap.cur_freq_valid,
+        requested_hz: snap.requested_hz,
+        dtb_frequencies_hz: snap.dtb_frequencies_hz,
+        intersected_frequencies_hz: snap.intersected_frequencies_hz,
+        firmware_rates,
         available_frequencies_hz: snap.available_frequencies_hz,
         min_freq_hz: snap.min_freq_hz,
         max_freq_hz: snap.max_freq_hz,
@@ -211,14 +219,25 @@ pub(crate) struct DmcRuntime<H: DmcHardware> {
     // A DMC-only build, missing CPU driver or failed governor startup must
     // never expose active scaling without periodic thermal supervision.
     supervised: bool,
+    firmware_rates: Option<Vec<DmcFirmwareRate>>,
 }
 
 impl<H: DmcHardware> DmcRuntime<H> {
-    pub(crate) fn new(ctrl: Rk3576DmcController, hw: H) -> Self {
+    pub(crate) fn new(ctrl: Rk3576DmcController, hw: H, rates: Option<&[RateInfo]>) -> Self {
+        let firmware_rates = rates.map(|rates| {
+            rates
+                .iter()
+                .map(|rate| match *rate {
+                    RateInfo::Discrete(hz) => DmcFirmwareRate::Discrete(hz),
+                    RateInfo::Range { min, max, step } => DmcFirmwareRate::Range { min, max, step },
+                })
+                .collect()
+        });
         Self {
             ctrl,
             hw,
             supervised: false,
+            firmware_rates,
         }
     }
 
@@ -227,7 +246,7 @@ impl<H: DmcHardware> DmcRuntime<H> {
         if !self.supervised {
             snap.mode = DmcScalingMode::ReadOnlyStageA;
         }
-        to_public_snapshot(snap)
+        to_public_snapshot(snap, self.firmware_rates.clone())
     }
 
     #[cfg(any(test, feature = "rk3576-cpufreq"))]
@@ -498,13 +517,12 @@ fn probe_dmc(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
 
         let boot_hz = scmi::clock_rate(clock.phandle, clock_id)
             .ok_or_else(|| OnProbeError::other("rk3576-dmc SCMI CLOCK_RATE_GET(550) failed"))?;
-        let advertised = match scmi::describe_clock_rates(clock.phandle, clock_id) {
-            Ok(rates) => convert_scmi_rates(&rates),
-            Err(err) => {
-                warn!("rk3576-dmc: SCMI CLOCK_DESCRIBE_RATES(550) unavailable: {err:?}");
-                Vec::new()
-            }
-        };
+        let firmware_rates = scmi::describe_clock_rates(clock.phandle, clock_id)
+            .inspect_err(|err| {
+                warn!("rk3576-dmc: SCMI CLOCK_DESCRIBE_RATES(550) unavailable: {err:?}")
+            })
+            .ok();
+        let advertised = convert_scmi_rates(firmware_rates.as_deref().unwrap_or_default());
 
         // Strictly read-only Rockchip SIP discovery (universally read-only 0x8200_0001
         // version and 0x8200_0008/0x05 GET_RATE; avoids ambiguous 0x08 subcommand).
@@ -546,7 +564,7 @@ fn probe_dmc(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             logic_rail,
             max_ddr_uv,
         };
-        if !DMC_SLOT.install(DmcRuntime::new(ctrl, hw)) {
+        if !DMC_SLOT.install(DmcRuntime::new(ctrl, hw, firmware_rates.as_deref())) {
             return Err(OnProbeError::other("rk3576-dmc failed to publish state"));
         }
         info!(
@@ -766,11 +784,12 @@ mod tests {
             OtpOppInfo::default(),
         )
         .unwrap();
-        let adv = convert_scmi_rates(&[
+        let rates = [
             RateInfo::Discrete(528_000_000),
             RateInfo::Discrete(1_560_000_000),
             RateInfo::Discrete(2_736_000_000),
-        ]);
+        ];
+        let adv = convert_scmi_rates(&rates);
 
         // Stage A (default)
         let mut rt_a = DmcRuntime::new(
@@ -789,6 +808,7 @@ mod tests {
                 ddr_uv: 750_000,
                 logic_uv: 750_000,
             },
+            Some(&rates),
         );
         rt_a.thermal_tick(Some(86_000)).unwrap();
         assert_eq!(rt_a.hw.hz, 1_560_000_000);
@@ -797,6 +817,21 @@ mod tests {
         assert_eq!(snap.governor, "readonly");
         assert_eq!(snap.cur_freq_hz, 1_560_000_000);
         assert_eq!(snap.temp_mc, Some(42_000));
+        assert_eq!(
+            snap.firmware_rates,
+            Some(alloc::vec![
+                DmcFirmwareRate::Discrete(528_000_000),
+                DmcFirmwareRate::Discrete(1_560_000_000),
+                DmcFirmwareRate::Discrete(2_736_000_000),
+            ])
+        );
+        assert_eq!(snap.dtb_frequencies_hz.len(), 4);
+        assert_eq!(
+            snap.intersected_frequencies_hz,
+            snap.available_frequencies_hz
+        );
+        assert_eq!(snap.intersected_frequencies_hz.len(), 3);
+        assert_eq!(snap.requested_hz, None);
         assert_eq!(
             rt_a.set_frequency(2_736_000_000, Some(42_000)),
             Err(DmcControlError::ReadOnly)
@@ -819,6 +854,7 @@ mod tests {
                 ddr_uv: 750_000,
                 logic_uv: 750_000,
             },
+            Some(&rates),
         );
         assert_eq!(rt_b.snapshot(Some(42_000)).scaling_mode, "read-only");
         assert_eq!(
@@ -840,6 +876,10 @@ mod tests {
         );
         rt_b.thermal_tick(Some(86_000)).unwrap();
         assert_eq!(rt_b.hw.hz, 528_000_000);
+        let cooled = rt_b.snapshot(Some(86_000));
+        assert_eq!(cooled.requested_hz, Some(2_736_000_000));
+        assert_eq!(cooled.available_frequencies_hz, alloc::vec![528_000_000]);
+        assert_eq!(cooled.intersected_frequencies_hz.len(), 3);
         assert_eq!(
             rt_b.set_frequency(1_068_000_000, Some(42_000)),
             Err(DmcControlError::InvalidFrequency)

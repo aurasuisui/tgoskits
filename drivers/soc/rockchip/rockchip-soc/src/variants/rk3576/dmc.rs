@@ -502,7 +502,12 @@ pub trait DmcHardware {
 /// Immutable telemetry snapshot reported to `/sys/class/devfreq/dmc`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DmcSnapshot {
+    /// Last good clock sample. Only a valid sample describes the live clock.
     pub cur_freq_hz: u64,
+    pub cur_freq_valid: bool,
+    pub requested_hz: Option<u64>,
+    pub dtb_frequencies_hz: Vec<u64>,
+    pub intersected_frequencies_hz: Vec<u64>,
     pub available_frequencies_hz: Vec<u64>,
     pub min_freq_hz: u64,
     pub max_freq_hz: u64,
@@ -523,6 +528,7 @@ pub struct Rk3576DmcController {
     mode: DmcScalingMode,
     thermal: DmcThermalState,
     current_hz: u64,
+    requested_hz: Option<u64>,
     current_ddr_uv: u32,
     last_logic_uv: u32,
     sip_version: Option<u32>,
@@ -560,21 +566,20 @@ impl Rk3576DmcController {
                 .any(|o| o.frequency_hz <= DMC_THERMAL_SEVERE_CAP_HZ)
             && intersected.iter().any(|o| o.frequency_hz == boot_hz);
 
-        let (mode, admitted_opps) = if stage_b_eligible {
-            (DmcScalingMode::ActiveStageB, intersected)
-        } else if !intersected.is_empty() {
-            (DmcScalingMode::ReadOnlyStageA, intersected)
+        let mode = if stage_b_eligible {
+            DmcScalingMode::ActiveStageB
         } else {
-            (DmcScalingMode::ReadOnlyStageA, table.opps.clone())
+            DmcScalingMode::ReadOnlyStageA
         };
 
         let thermal = DmcThermalState::new(table.low_temp_mc, table.temp_hysteresis_mc);
         Self {
             table,
-            admitted_opps,
+            admitted_opps: intersected,
             mode,
             thermal,
             current_hz: boot_hz,
+            requested_hz: None,
             current_ddr_uv: boot_ddr_uv,
             last_logic_uv: boot_logic_uv,
             sip_version,
@@ -605,7 +610,8 @@ impl Rk3576DmcController {
     /// Build a live telemetry snapshot (reads current rails/clock when possible).
     pub fn snapshot<H: DmcHardware>(&mut self, hw: &mut H, temp_mc: Option<i32>) -> DmcSnapshot {
         self.thermal.update(temp_mc);
-        if let Ok(hz) = hw.get_rate_hz() {
+        let rate = hw.get_rate_hz();
+        if let Ok(hz) = rate {
             self.current_hz = hz;
         }
         let ddr = hw.get_ddr_uv();
@@ -625,6 +631,10 @@ impl Rk3576DmcController {
         let max_freq_hz = avail.last().copied().unwrap_or_default();
         DmcSnapshot {
             cur_freq_hz: self.current_hz,
+            cur_freq_valid: rate.is_ok(),
+            requested_hz: self.requested_hz,
+            dtb_frequencies_hz: self.table.opps.iter().map(|o| o.frequency_hz).collect(),
+            intersected_frequencies_hz: self.admitted_opps.iter().map(|o| o.frequency_hz).collect(),
             available_frequencies_hz: avail,
             min_freq_hz,
             max_freq_hz,
@@ -665,7 +675,10 @@ impl Rk3576DmcController {
         temp_mc: Option<i32>,
         hw: &mut H,
     ) -> Result<(), DmcError> {
-        self.update_target(Some(target_hz), temp_mc, hw)
+        self.update_target(Some(target_hz), temp_mc, hw)?;
+        // Thermal enforcement never changes the last accepted userspace request.
+        self.requested_hz = Some(target_hz);
+        Ok(())
     }
 
     fn update_target<H: DmcHardware>(
@@ -822,6 +835,7 @@ mod tests {
         ddr_uv: u32,
         logic_uv: u32,
         ops: Vec<DmcOp>,
+        clock_error: Option<DmcError>,
         ddr_error: Option<DmcError>,
         logic_error: Option<DmcError>,
         fail_clock_on: Option<u64>,
@@ -837,6 +851,7 @@ mod tests {
                 ddr_uv,
                 logic_uv,
                 ops: Vec::new(),
+                clock_error: None,
                 ddr_error: None,
                 logic_error: None,
                 fail_clock_on: None,
@@ -849,7 +864,7 @@ mod tests {
 
     impl DmcHardware for MockDmcHw {
         fn get_rate_hz(&mut self) -> Result<u64, DmcError> {
-            Ok(self.hz)
+            self.clock_error.map_or(Ok(self.hz), Err)
         }
         fn set_rate_hz(&mut self, hz: u64) -> Result<(), DmcError> {
             if self.fail_clock_on == Some(hz) {
@@ -945,6 +960,50 @@ mod tests {
     }
 
     #[test]
+    fn stage_a_empty_firmware_and_failed_sampling_are_visible() {
+        let mut ctrl = Rk3576DmcController::new(
+            rock4d_dmc_table(),
+            &[],
+            true,
+            true,
+            1_560_000_000,
+            750_000,
+            750_000,
+            None,
+        );
+        let mut hw = MockDmcHw::new(528_000_000, 800_000, 750_000);
+        hw.clock_error = Some(DmcError::ClockReadFailed);
+        hw.ddr_error = Some(DmcError::VoltageReadFailed);
+        hw.logic_error = Some(DmcError::VoltageReadFailed);
+        let snap = ctrl.snapshot(&mut hw, Some(40_000));
+        assert_eq!(snap.mode, DmcScalingMode::ReadOnlyStageA);
+        assert_eq!(
+            snap.dtb_frequencies_hz,
+            vec![528_000_000, 1_068_000_000, 1_560_000_000, 2_736_000_000]
+        );
+        assert!(snap.intersected_frequencies_hz.is_empty());
+        assert!(snap.available_frequencies_hz.is_empty());
+        assert_eq!((snap.min_freq_hz, snap.max_freq_hz), (0, 0));
+        assert!(!snap.cur_freq_valid);
+        assert_eq!(snap.requested_hz, None);
+        assert_eq!(
+            (snap.ddr_error, snap.logic_error),
+            (
+                Some(DmcError::VoltageReadFailed),
+                Some(DmcError::VoltageReadFailed)
+            )
+        );
+        hw.clock_error = None;
+        hw.ddr_error = None;
+        let recovered = ctrl.snapshot(&mut hw, None);
+        assert!(recovered.cur_freq_valid);
+        assert_eq!(recovered.cur_freq_hz, 528_000_000);
+        assert_eq!(recovered.ddr_error, None);
+        assert_eq!(recovered.logic_error, Some(DmcError::VoltageReadFailed));
+        assert!(hw.ops.is_empty());
+    }
+
+    #[test]
     fn stage_a_default_is_readonly_and_rejects_writes() {
         let table = rock4d_dmc_table();
         let adv = [AdvertisedRates::Discrete(vec![
@@ -1008,6 +1067,7 @@ mod tests {
             assert!(hw.ops.is_empty());
             ctrl.thermal_tick(temp, &mut hw).unwrap();
             let after = ctrl.snapshot(&mut hw, temp);
+            assert_eq!(after.requested_hz, Some(2_736_000_000));
             assert_eq!(after.cur_freq_hz, expected);
             assert!(after.cur_freq_hz <= after.max_freq_hz);
             assert!(

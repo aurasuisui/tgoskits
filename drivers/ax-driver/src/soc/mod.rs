@@ -58,10 +58,24 @@ impl RockchipPinCtrl {
 #[cfg(feature = "pwm")]
 mod cv181x_clock;
 
+/// Raw firmware descriptors, preserved in SCMI response order without
+/// expanding a possibly large or continuous range into discrete frequencies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmcFirmwareRate {
+    Discrete(u64),
+    Range { min: u64, max: u64, step: u64 },
+}
+
 /// Public telemetry snapshot consumed by StarryOS `/sys/class/devfreq/dmc`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DmcSnapshot {
     pub cur_freq_hz: u64,
+    pub cur_freq_valid: bool,
+    pub requested_hz: Option<u64>,
+    /// None represents a failed query. An empty successful reply stays empty.
+    pub firmware_rates: Option<alloc::vec::Vec<DmcFirmwareRate>>,
+    pub dtb_frequencies_hz: alloc::vec::Vec<u64>,
+    pub intersected_frequencies_hz: alloc::vec::Vec<u64>,
     pub available_frequencies_hz: alloc::vec::Vec<u64>,
     pub min_freq_hz: u64,
     pub max_freq_hz: u64,
@@ -91,7 +105,7 @@ pub use rockchip::rk3576_dmc as dmc;
 
 #[cfg(not(feature = "rk3576-dmc"))]
 pub mod dmc {
-    pub use super::{DmcControlError, DmcSnapshot};
+    pub use super::{DmcControlError, DmcFirmwareRate, DmcSnapshot};
 
     pub fn is_present() -> bool {
         false

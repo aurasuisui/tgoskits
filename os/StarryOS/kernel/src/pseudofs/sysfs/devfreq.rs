@@ -5,14 +5,18 @@
 //! - `/sys/devices/virtual/devfreq/dmc/`:
 //!   - Read-only (`0o444`): `cur_freq`, `available_frequencies`, `min_freq`,
 //!     `max_freq`, `governor`, `vdd_ddr_uv`, `vdd_logic_uv`, `temp_mc`,
-//!     `scaling_mode`, `sip_version`, `vdd_ddr_source`, `vdd_logic_source`, `faulted`
+//!     `scaling_mode`, `sip_version`, `vdd_ddr_source`, `vdd_logic_source`, `faulted`,
+//!     `cur_freq_valid`, `firmware_frequencies`, `dtb_frequencies`, `intersected_frequencies`.
+//!     Firmware ranges are printed as min..=max/step in Hz. A failed firmware
+//!     query prints unavailable. An empty successful reply prints an empty line.
+//!     Numeric hardware readings fail with EIO when the current sample is invalid.
 //!   - Writable (`0o644`, `CAP_SYS_ADMIN` required): `userspace/set_freq`
 //!     (returns `EPERM` without `CAP_SYS_ADMIN`, `EOPNOTSUPP` in Stage-A
 //!     read-only mode, `EINVAL` on unadvertised/malformed frequencies).
 
 use alloc::{format, string::String, sync::Arc};
 
-use ax_driver::soc::dmc::{self, DmcControlError, DmcSnapshot};
+use ax_driver::soc::dmc::{self, DmcControlError, DmcFirmwareRate, DmcSnapshot};
 use axfs_ng_vfs::{NodePermission, VfsError, VfsResult};
 use linux_raw_sys::general::CAP_SYS_ADMIN;
 
@@ -139,131 +143,103 @@ fn format_hz_list(freqs: &[u64]) -> String {
     out
 }
 
-pub(super) fn virtual_dir_with(
-    fs: Arc<SimpleFs>,
-    backend: Arc<dyn DevfreqBackend>,
-) -> DirMaker {
+fn format_firmware_rates(rates: Option<&[DmcFirmwareRate]>) -> String {
+    let Some(rates) = rates else {
+        return String::from("unavailable\n");
+    };
+    let mut out = String::new();
+    for (i, rate) in rates.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        match rate {
+            DmcFirmwareRate::Discrete(hz) => out.push_str(&format!("{hz}")),
+            DmcFirmwareRate::Range { min, max, step } => {
+                out.push_str(&format!("{min}..={max}/{step}"))
+            }
+        }
+    }
+    out.push('\n');
+    out
+}
+
+type ReadAttribute = (&'static str, fn(&DmcSnapshot) -> VfsResult<String>);
+
+const ATTRIBUTES: &[ReadAttribute] = &[
+    ("cur_freq", |s| {
+        if !s.cur_freq_valid {
+            return Err(VfsError::Io);
+        }
+        Ok(format!("{}\n", s.cur_freq_hz))
+    }),
+    ("cur_freq_valid", |s| {
+        Ok(format!("{}\n", u8::from(s.cur_freq_valid)))
+    }),
+    ("firmware_frequencies", |s| {
+        Ok(format_firmware_rates(s.firmware_rates.as_deref()))
+    }),
+    ("dtb_frequencies", |s| {
+        Ok(format_hz_list(&s.dtb_frequencies_hz))
+    }),
+    ("intersected_frequencies", |s| {
+        Ok(format_hz_list(&s.intersected_frequencies_hz))
+    }),
+    ("available_frequencies", |s| {
+        Ok(format_hz_list(&s.available_frequencies_hz))
+    }),
+    ("min_freq", |s| {
+        if s.available_frequencies_hz.is_empty() {
+            return Err(VfsError::Io);
+        }
+        Ok(format!("{}\n", s.min_freq_hz))
+    }),
+    ("max_freq", |s| {
+        if s.available_frequencies_hz.is_empty() {
+            return Err(VfsError::Io);
+        }
+        Ok(format!("{}\n", s.max_freq_hz))
+    }),
+    ("governor", |s| Ok(format!("{}\n", s.governor))),
+    ("vdd_ddr_uv", |s| {
+        if s.ddr_source != "on_vsel" {
+            return Err(VfsError::Io);
+        }
+        Ok(format!("{}\n", s.vdd_ddr_uv))
+    }),
+    ("vdd_logic_uv", |s| {
+        if s.logic_source != "on_vsel" {
+            return Err(VfsError::Io);
+        }
+        Ok(format!("{}\n", s.vdd_logic_uv))
+    }),
+    ("vdd_ddr_source", |s| Ok(format!("{}\n", s.ddr_source))),
+    ("vdd_logic_source", |s| Ok(format!("{}\n", s.logic_source))),
+    ("faulted", |s| Ok(format!("{}\n", u8::from(s.faulted)))),
+    ("temp_mc", |s| {
+        Ok(format!("{}\n", s.temp_mc.ok_or(VfsError::Io)?))
+    }),
+    ("scaling_mode", |s| Ok(format!("{}\n", s.scaling_mode))),
+    ("sip_version", |s| {
+        Ok(match s.sip_version {
+            Some(ver) => format!("{ver:#010x}\n"),
+            None => String::from("unavailable\n"),
+        })
+    }),
+];
+
+pub(super) fn virtual_dir_with(fs: Arc<SimpleFs>, backend: Arc<dyn DevfreqBackend>) -> DirMaker {
     let mut dmc_dir = DirMapping::new();
-
-    {
+    for &(name, read) in ATTRIBUTES {
         let b = backend.clone();
         dmc_dir.add(
-            "cur_freq",
+            name,
             ro_attr(fs.clone(), move || {
-                let s = b.snapshot().ok_or(VfsError::Io)?;
-                Ok(format!("{}\n", s.cur_freq_hz))
-            }),
-        );
-    }
-    {
-        let b = backend.clone();
-        dmc_dir.add(
-            "available_frequencies",
-            ro_attr(fs.clone(), move || {
-                let s = b.snapshot().ok_or(VfsError::Io)?;
-                Ok(format_hz_list(&s.available_frequencies_hz))
-            }),
-        );
-    }
-    {
-        let b = backend.clone();
-        dmc_dir.add(
-            "min_freq",
-            ro_attr(fs.clone(), move || {
-                let s = b.snapshot().ok_or(VfsError::Io)?;
-                Ok(format!("{}\n", s.min_freq_hz))
-            }),
-        );
-    }
-    {
-        let b = backend.clone();
-        dmc_dir.add(
-            "max_freq",
-            ro_attr(fs.clone(), move || {
-                let s = b.snapshot().ok_or(VfsError::Io)?;
-                Ok(format!("{}\n", s.max_freq_hz))
-            }),
-        );
-    }
-    {
-        let b = backend.clone();
-        dmc_dir.add(
-            "governor",
-            ro_attr(fs.clone(), move || {
-                let s = b.snapshot().ok_or(VfsError::Io)?;
-                Ok(format!("{}\n", s.governor))
-            }),
-        );
-    }
-    {
-        let b = backend.clone();
-        dmc_dir.add(
-            "vdd_ddr_uv",
-            ro_attr(fs.clone(), move || {
-                let s = b.snapshot().ok_or(VfsError::Io)?;
-                if s.ddr_source != "on_vsel" { return Err(VfsError::Io); }
-                Ok(format!("{}\n", s.vdd_ddr_uv))
-            }),
-        );
-    }
-    {
-        let b = backend.clone();
-        dmc_dir.add(
-            "vdd_logic_uv",
-            ro_attr(fs.clone(), move || {
-                let s = b.snapshot().ok_or(VfsError::Io)?;
-                if s.logic_source != "on_vsel" { return Err(VfsError::Io); }
-                Ok(format!("{}\n", s.vdd_logic_uv))
-            }),
-        );
-    }
-    {
-        let b = backend.clone();
-        dmc_dir.add(
-            "temp_mc",
-            ro_attr(fs.clone(), move || {
-                let s = b.snapshot().ok_or(VfsError::Io)?;
-                let temp = s.temp_mc.ok_or(VfsError::Io)?;
-                Ok(format!("{temp}\n"))
-            }),
-        );
-    }
-    {
-        let b = backend.clone();
-        dmc_dir.add(
-            "scaling_mode",
-            ro_attr(fs.clone(), move || {
-                let s = b.snapshot().ok_or(VfsError::Io)?;
-                Ok(format!("{}\n", s.scaling_mode))
-            }),
-        );
-    }
-    {
-        let b = backend.clone();
-        dmc_dir.add(
-            "sip_version",
-            ro_attr(fs.clone(), move || {
-                let s = b.snapshot().ok_or(VfsError::Io)?;
-                match s.sip_version {
-                    Some(ver) => Ok(format!("{ver:#010x}\n")),
-                    None => Ok(String::from("unavailable\n")),
-                }
+                let snap = b.snapshot().ok_or(VfsError::Io)?;
+                read(&snap)
             }),
         );
     }
 
-    for name in ["vdd_ddr_source", "vdd_logic_source", "faulted"] {
-        let b = backend.clone();
-        dmc_dir.add(name, ro_attr(fs.clone(), move || {
-            let s = b.snapshot().ok_or(VfsError::Io)?;
-            let text = match name {
-                "vdd_ddr_source" => s.ddr_source,
-                "vdd_logic_source" => s.logic_source,
-                _ => if s.faulted { "1" } else { "0" },
-            };
-            Ok(format!("{text}\n"))
-        }));
-    }
     let mut userspace = DirMapping::new();
     {
         let b = backend;
@@ -274,7 +250,11 @@ pub(super) fn virtual_dir_with(
                 RwFile::new(move |req| match req {
                     SimpleFileOperation::Read => {
                         let s = b.snapshot().ok_or(VfsError::Io)?;
-                        Ok(Some(format!("{}\n", s.cur_freq_hz).into_bytes()))
+                        let text = match s.requested_hz {
+                            Some(hz) => format!("{hz}\n"),
+                            None => String::from("undefined\n"),
+                        };
+                        Ok(Some(text.into_bytes()))
                     }
                     SimpleFileOperation::Write(data) => {
                         if !b.is_privileged() {
@@ -326,6 +306,23 @@ mod tests {
             Arc::new(Self {
                 snap: RawSpinLock::new(DmcSnapshot {
                     cur_freq_hz: 1_560_000_000,
+                    cur_freq_valid: true,
+                    requested_hz: None,
+                    firmware_rates: Some(vec![
+                        DmcFirmwareRate::Discrete(528_000_000),
+                        DmcFirmwareRate::Range {
+                            min: 1_560_000_000,
+                            max: 2_736_000_000,
+                            step: 12_000_000,
+                        },
+                    ]),
+                    dtb_frequencies_hz: vec![
+                        528_000_000,
+                        1_068_000_000,
+                        1_560_000_000,
+                        2_736_000_000,
+                    ],
+                    intersected_frequencies_hz: vec![528_000_000, 1_560_000_000, 2_736_000_000],
                     available_frequencies_hz: vec![528_000_000, 1_560_000_000, 2_736_000_000],
                     min_freq_hz: 528_000_000,
                     max_freq_hz: 2_736_000_000,
@@ -358,8 +355,13 @@ mod tests {
             if !s.available_frequencies_hz.contains(&hz) {
                 return Err(DmcControlError::InvalidFrequency);
             }
+            s.requested_hz = Some(hz);
             s.cur_freq_hz = hz;
-            s.vdd_ddr_uv = if hz == 2_736_000_000 { 825_000 } else { 750_000 };
+            s.vdd_ddr_uv = if hz == 2_736_000_000 {
+                825_000
+            } else {
+                750_000
+            };
             Ok(())
         }
 
@@ -399,19 +401,34 @@ mod tests {
         let backend = MockDmcBackend::new(false, false);
         let ctx = build_devfreq_fs(backend.clone());
 
-        assert_eq!(read_str(&ctx, "/class/devfreq/dmc/cur_freq"), "1560000000\n");
+        assert_eq!(
+            read_str(&ctx, "/class/devfreq/dmc/cur_freq"),
+            "1560000000\n"
+        );
         assert_eq!(
             read_str(&ctx, "/class/devfreq/dmc/available_frequencies"),
             "528000000 1560000000 2736000000\n"
         );
         assert_eq!(read_str(&ctx, "/class/devfreq/dmc/min_freq"), "528000000\n");
-        assert_eq!(read_str(&ctx, "/class/devfreq/dmc/max_freq"), "2736000000\n");
+        assert_eq!(
+            read_str(&ctx, "/class/devfreq/dmc/max_freq"),
+            "2736000000\n"
+        );
         assert_eq!(read_str(&ctx, "/class/devfreq/dmc/governor"), "readonly\n");
         assert_eq!(read_str(&ctx, "/class/devfreq/dmc/vdd_ddr_uv"), "750000\n");
-        assert_eq!(read_str(&ctx, "/class/devfreq/dmc/vdd_logic_uv"), "750000\n");
+        assert_eq!(
+            read_str(&ctx, "/class/devfreq/dmc/vdd_logic_uv"),
+            "750000\n"
+        );
         assert_eq!(read_str(&ctx, "/class/devfreq/dmc/temp_mc"), "41500\n");
-        assert_eq!(read_str(&ctx, "/class/devfreq/dmc/scaling_mode"), "read-only\n");
-        assert_eq!(read_str(&ctx, "/class/devfreq/dmc/sip_version"), "0x00000102\n");
+        assert_eq!(
+            read_str(&ctx, "/class/devfreq/dmc/scaling_mode"),
+            "read-only\n"
+        );
+        assert_eq!(
+            read_str(&ctx, "/class/devfreq/dmc/sip_version"),
+            "0x00000102\n"
+        );
 
         // RO attributes have 0o444 and reject writes.
         let ro = ctx.resolve("/class/devfreq/dmc/cur_freq").unwrap();
@@ -421,33 +438,108 @@ mod tests {
             Err(VfsError::PermissionDenied)
         );
 
-        let set_freq = ctx.resolve("/class/devfreq/dmc/userspace/set_freq").unwrap();
+        let set_freq = ctx
+            .resolve("/class/devfreq/dmc/userspace/set_freq")
+            .unwrap();
         assert_eq!(set_freq.metadata().unwrap().mode.bits(), 0o644);
         // Unprivileged -> EPERM.
         assert_eq!(
-            set_freq.entry().as_file().unwrap().write_at(b"2736000000\n", 0),
+            set_freq
+                .entry()
+                .as_file()
+                .unwrap()
+                .write_at(b"2736000000\n", 0),
             Err(VfsError::PermissionDenied)
         );
         // Privileged in Stage A -> EOPNOTSUPP (Unsupported).
         backend.privileged.store(true, Ordering::Relaxed);
         assert_eq!(
-            set_freq.entry().as_file().unwrap().write_at(b"2736000000\n", 0),
+            set_freq
+                .entry()
+                .as_file()
+                .unwrap()
+                .write_at(b"2736000000\n", 0),
             Err(VfsError::Unsupported)
         );
     }
 
     #[test]
+    fn devfreq_distinguishes_firmware_tables_and_rejects_stale_samples() {
+        let backend = MockDmcBackend::new(false, true);
+        let ctx = build_devfreq_fs(backend.clone());
+        let read = |name: &str| read_str(&ctx, &format!("/class/devfreq/dmc/{name}"));
+        assert_eq!(
+            read("firmware_frequencies"),
+            "528000000 1560000000..=2736000000/12000000\n"
+        );
+        assert_eq!(
+            read("dtb_frequencies"),
+            "528000000 1068000000 1560000000 2736000000\n"
+        );
+        assert_eq!(
+            read("intersected_frequencies"),
+            "528000000 1560000000 2736000000\n"
+        );
+        assert_eq!(read("userspace/set_freq"), "undefined\n");
+        {
+            let mut s = backend.snap.lock();
+            s.firmware_rates = Some(vec![]);
+            s.intersected_frequencies_hz.clear();
+            s.available_frequencies_hz.clear();
+            s.cur_freq_valid = false;
+            s.ddr_source = "unavailable";
+            s.logic_source = "external_dvs";
+        }
+        assert_eq!(read("firmware_frequencies"), "\n");
+        assert_eq!(read("intersected_frequencies"), "\n");
+        assert_eq!(read("available_frequencies"), "\n");
+        assert_eq!(read("cur_freq_valid"), "0\n");
+        assert_eq!(read("vdd_ddr_source"), "unavailable\n");
+        assert_eq!(read("vdd_logic_source"), "external_dvs\n");
+        for attr in [
+            "cur_freq",
+            "vdd_ddr_uv",
+            "vdd_logic_uv",
+            "min_freq",
+            "max_freq",
+        ] {
+            let loc = ctx.resolve(&format!("/class/devfreq/dmc/{attr}")).unwrap();
+            assert_eq!(
+                loc.entry().as_file().unwrap().read_at(&mut [0; 32], 0),
+                Err(VfsError::Io)
+            );
+        }
+        backend.snap.lock().firmware_rates = None;
+        assert_eq!(read("firmware_frequencies"), "unavailable\n");
+        assert_eq!(read("userspace/set_freq"), "undefined\n");
+    }
+
+    #[test]
     fn devfreq_stage_b_validates_and_applies_frequencies() {
         let backend = MockDmcBackend::new(true, true);
-        let ctx = build_devfreq_fs(backend);
-        let set_freq = ctx.resolve("/class/devfreq/dmc/userspace/set_freq").unwrap();
+        let ctx = build_devfreq_fs(backend.clone());
+        assert_eq!(
+            read_str(&ctx, "/class/devfreq/dmc/userspace/set_freq"),
+            "undefined\n"
+        );
+        let set_freq = ctx
+            .resolve("/class/devfreq/dmc/userspace/set_freq")
+            .unwrap();
 
         assert_eq!(
-            set_freq.entry().as_file().unwrap().write_at(b"not-a-num", 0),
+            set_freq
+                .entry()
+                .as_file()
+                .unwrap()
+                .write_at(b"not-a-num", 0),
             Err(VfsError::InvalidInput)
         );
         assert_eq!(
-            set_freq.entry().as_file().unwrap().write_at(b"1068000000", 0),
+            set_freq
+                .entry()
+                .as_file()
+                .unwrap()
+                .write_at(b"1068000000", 0),
             Err(VfsError::InvalidInput)
         );
         for bad in [
@@ -463,7 +555,11 @@ mod tests {
         }
         // Non-zero write offset must fail with EINVAL.
         assert_eq!(
-            set_freq.entry().as_file().unwrap().write_at(b"2736000000", 1),
+            set_freq
+                .entry()
+                .as_file()
+                .unwrap()
+                .write_at(b"2736000000", 1),
             Err(VfsError::InvalidInput)
         );
         set_freq
@@ -472,8 +568,13 @@ mod tests {
             .unwrap()
             .write_at(b"2736000000\n", 0)
             .unwrap();
-        assert_eq!(read_str(&ctx, "/class/devfreq/dmc/cur_freq"), "2736000000\n");
+        assert_eq!(
+            read_str(&ctx, "/class/devfreq/dmc/cur_freq"),
+            "2736000000\n"
+        );
         assert_eq!(read_str(&ctx, "/class/devfreq/dmc/vdd_ddr_uv"), "825000\n");
+        backend.snap.lock().cur_freq_hz = 528_000_000;
+        assert_eq!(read_str(&ctx, "/class/devfreq/dmc/cur_freq"), "528000000\n");
         assert_eq!(
             read_str(&ctx, "/class/devfreq/dmc/userspace/set_freq"),
             "2736000000\n"
