@@ -513,16 +513,20 @@ fn parse_governor(bootargs: Option<&str>) -> Governor {
     }
 }
 
+// Enumeration and snapshots share the same immutable topology used for
+// scheduling policy decisions. Only OPPs and limits need fresh driver reads.
+fn topology(states: &[DomainState]) -> impl Iterator<Item = &DomainInfo> {
+    states.iter().map(|state| &state.info)
+}
+
 fn domain_snapshot(
     driver: &mut rdif_cpufreq::CpuFreq,
     domain: DomainId,
     states: &[DomainState],
 ) -> Result<DomainSnapshot, FrequencyError> {
-    // Domain membership is fixed at worker start after all CPUs are online.
-    let info = states
-        .iter()
-        .find(|state| state.info.id == domain)
-        .map(|state| state.info.clone())
+    let info = topology(states)
+        .find(|info| info.id == domain)
+        .cloned()
         .ok_or(FrequencyError::InvalidDomain)?;
     Ok(DomainSnapshot {
         info,
@@ -540,7 +544,7 @@ fn handle_request(
     refresh: Result<(), FrequencyError>,
 ) {
     match request {
-        Request::Domains(done) => done.finish(with_device(device, |driver| driver.domains())),
+        Request::Domains(done) => done.finish(Ok(topology(states).cloned().collect())),
         Request::Snapshot(domain, done) => {
             done.finish(with_device(device, |driver| {
                 domain_snapshot(driver, domain, states)
@@ -1173,6 +1177,31 @@ mod tests {
         assert_eq!(observe_window(10, None), (1, true));
         assert_eq!(observe_window(110, Some(10)), (100, false));
         assert_eq!(observe_window(90, Some(110)), (1, false));
+    }
+
+    #[test]
+    fn topology_reads_keep_logical_cpu_order_and_return_independent_copies() {
+        use super::{DomainId, DomainInfo, DomainState, Policy, topology};
+        let states = [([3, 1], 9), ([0, 2], 5)].map(|(ids, id)| DomainState {
+            info: DomainInfo {
+                id: DomainId::new(id),
+                cpu_ids: ids.into(),
+            },
+            policy: Policy::Governor(Governor::Ondemand),
+            last_error: None,
+            last_fixed_adjustment: None,
+        });
+        let mut first: super::Vec<_> = topology(&states).cloned().collect();
+        first[0].cpu_ids.clear();
+        assert_eq!(topology(&states).next().unwrap().cpu_ids, [3, 1]);
+        assert_eq!(
+            topology(&states)
+                .find(|info| info.id == DomainId::new(5))
+                .unwrap()
+                .cpu_ids,
+            [0, 2]
+        );
+        assert!(!topology(&states).any(|info| info.id == DomainId::new(0)));
     }
 
     #[test]
