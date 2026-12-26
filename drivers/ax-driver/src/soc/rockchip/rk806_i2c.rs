@@ -175,6 +175,19 @@ pub(crate) struct BuckStatus {
     pub uv: u32,
 }
 
+impl BuckStatus {
+    /// ON_VSEL is only the active selector while software controls this rail.
+    pub(crate) fn active_uv(&self, buck: Rk806Buck) -> Result<u32, Rk806Error> {
+        if !self.enabled {
+            Err(Rk806Error::RailDisabled(buck))
+        } else if self.dvs_controlled {
+            Err(Rk806Error::RailDvsControlled(buck))
+        } else {
+            Ok(self.uv)
+        }
+    }
+}
+
 /// Result of a stepped, readback-verified voltage transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SteppedVoltageResult {
@@ -281,14 +294,9 @@ impl<T: Rk806Transport> Rk806Controller<T> {
         selector_to_uv(selector)
     }
 
-    /// Read the voltage of an enabled rail (e.g. read-only `vdd_logic_s0`
-    /// monitoring) without requiring software-write eligibility.
+    /// Observe a rail without writing it. Never report the inactive ON_VSEL bank.
     pub(crate) fn read_buck_uv_readonly(&mut self, buck: Rk806Buck) -> Result<u32, Rk806Error> {
-        let status = self.read_buck_status(buck)?;
-        if !status.enabled {
-            return Err(Rk806Error::RailDisabled(buck));
-        }
-        Ok(status.uv)
+        self.read_buck_status(buck)?.active_uv(buck)
     }
 
     /// Direct single-selector write with settle delay (used by NPU compatibility path).
@@ -348,6 +356,11 @@ impl<T: Rk806Transport> Rk806Controller<T> {
             } else {
                 current_sel.saturating_sub(max_step_sel).max(target_sel)
             };
+            if buck == Rk806Buck::Buck10 {
+                // External DVS can take over either rail between ramp steps.
+                self.check_buck_writable(Rk806Buck::Buck7)?;
+                self.check_buck_writable(buck)?;
+            }
             self.write_reg(reg, next_sel)?;
             let settle_us = if next_sel == target_sel {
                 FINAL_SETTLE_US
@@ -852,7 +865,19 @@ mod tests {
             ctrl.read_buck_uv(Rk806Buck::Buck10),
             Err(Rk806Error::RailDvsControlled(Rk806Buck::Buck10))
         );
-        assert_eq!(ctrl.read_buck_uv_readonly(Rk806Buck::Buck10), Ok(750_000));
+        assert_eq!(
+            ctrl.read_buck_uv_readonly(Rk806Buck::Buck10),
+            Err(Rk806Error::RailDvsControlled(Rk806Buck::Buck10))
+        );
+        let (reg, mask) = Rk806Buck::Buck7.vsel_ctr_reg();
+        ctrl.transport.regs[reg as usize] |= mask;
+        let status = ctrl.read_buck_status(Rk806Buck::Buck7).unwrap();
+        assert!(status.enabled && status.dvs_controlled);
+        assert_eq!(status.uv, 750_000);
+        assert_eq!(
+            ctrl.read_buck_uv_readonly(Rk806Buck::Buck7),
+            Err(Rk806Error::RailDvsControlled(Rk806Buck::Buck7))
+        );
         assert!(ctrl.transport.writes.is_empty());
     }
 

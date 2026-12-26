@@ -483,6 +483,8 @@ pub enum DmcError {
     ClockWriteFailed,
     ClockReadbackMismatch { expected_hz: u64, actual_hz: u64 },
     VoltageReadFailed,
+    ExternalDvs,
+    RailDisabled,
     VoltageWriteFailed,
     VoltageInsufficient { required_uv: u32, actual_uv: u32 },
     FaultedLatched,
@@ -506,6 +508,8 @@ pub struct DmcSnapshot {
     pub max_freq_hz: u64,
     pub vdd_ddr_uv: u32,
     pub vdd_logic_uv: u32,
+    pub ddr_error: Option<DmcError>,
+    pub logic_error: Option<DmcError>,
     pub temp_mc: Option<i32>,
     pub mode: DmcScalingMode,
     pub sip_version: Option<u32>,
@@ -531,7 +535,7 @@ impl Rk3576DmcController {
     ///
     /// Enters [`DmcScalingMode::ActiveStageB`] ONLY if:
     /// 1. `scaling_requested` is `true` (`dmc.scaling=1` bootarg),
-    /// 2. `ddr_rail_writable` is `true` (`DCDC_REG10` enabled & non-DVS),
+    /// 2. Both DDR and logic rails are enabled with a confirmed active selector,
     /// 3. `boot_logic_uv >= MIN_SAFE_VDD_LOGIC_UV`,
     /// 4. BL31 advertised at least 2 DTB OPPs AND `boot_hz` matches one of them.
     #[allow(clippy::too_many_arguments)]
@@ -539,7 +543,7 @@ impl Rk3576DmcController {
         table: DmcOppTable,
         advertised: &[AdvertisedRates],
         scaling_requested: bool,
-        ddr_rail_writable: bool,
+        rails_trusted: bool,
         boot_hz: u64,
         boot_ddr_uv: u32,
         boot_logic_uv: u32,
@@ -547,7 +551,7 @@ impl Rk3576DmcController {
     ) -> Self {
         let intersected = intersect_with_bl31_rates(&table, advertised);
         let stage_b_eligible = scaling_requested
-            && ddr_rail_writable
+            && rails_trusted
             && boot_logic_uv >= MIN_SAFE_VDD_LOGIC_UV
             && intersected.len() >= 2
             && intersected.iter().any(|o| o.frequency_hz == boot_hz);
@@ -607,10 +611,15 @@ impl Rk3576DmcController {
         if let Ok(hz) = hw.get_rate_hz() {
             self.current_hz = hz;
         }
-        if let Ok(ddr) = hw.get_ddr_uv() {
+        let ddr = hw.get_ddr_uv();
+        let logic = hw.get_logic_uv();
+        if self.mode == DmcScalingMode::ActiveStageB && (ddr.is_err() || logic.is_err()) {
+            self.faulted = true;
+        }
+        if let Ok(ddr) = ddr {
             self.current_ddr_uv = ddr;
         }
-        if let Ok(logic) = hw.get_logic_uv() {
+        if let Ok(logic) = logic {
             self.last_logic_uv = logic;
         }
         let eff = self.effective_opps();
@@ -624,6 +633,8 @@ impl Rk3576DmcController {
             max_freq_hz,
             vdd_ddr_uv: self.current_ddr_uv,
             vdd_logic_uv: self.last_logic_uv,
+            ddr_error: ddr.err(),
+            logic_error: logic.err(),
             temp_mc,
             mode: self.mode,
             sip_version: self.sip_version,
@@ -660,43 +671,47 @@ impl Rk3576DmcController {
             .ok_or(DmcError::OppUnavailable)?;
 
         let required_logic = self.table.required_logic_uv(&opp);
-        let actual_logic = hw.get_logic_uv()?;
-        self.last_logic_uv = actual_logic;
-        if actual_logic < required_logic {
-            return Err(DmcError::LogicRailTooLow {
-                required_uv: required_logic,
-                actual_uv: actual_logic,
-            });
-        }
-
+        self.verify_rails(hw, required_logic)?;
         let target_ddr_uv = self
             .table
             .effective_center_uv(&opp, self.thermal.cold_floor_active);
 
-        if target_hz == self.current_hz && target_ddr_uv == self.current_ddr_uv {
-            return Ok(());
+        // Recheck both control sources at each boundary. A failed rail
+        // observation never authorizes a clock change based on cached state.
+        if target_ddr_uv > self.current_ddr_uv {
+            self.apply_ddr_voltage(target_ddr_uv, hw)?;
+            self.verify_rails(hw, required_logic)?;
+            if self.current_ddr_uv < target_ddr_uv {
+                self.faulted = true;
+                return Err(DmcError::VoltageInsufficient {
+                    required_uv: target_ddr_uv,
+                    actual_uv: self.current_ddr_uv,
+                });
+            }
         }
-
-        if target_hz >= self.current_hz {
-            // Upshift: raise vdd_ddr_s0 BEFORE raising DDR clock.
-            if target_ddr_uv > self.current_ddr_uv {
-                self.apply_ddr_voltage(target_ddr_uv, hw)?;
-            }
-            if target_hz != self.current_hz {
-                self.apply_ddr_clock(target_hz, hw)?;
-            }
-            if target_ddr_uv < self.current_ddr_uv {
-                self.apply_ddr_voltage(target_ddr_uv, hw)?;
-            }
-        } else {
-            // Downshift: lower DDR clock BEFORE lowering vdd_ddr_s0.
-            if target_ddr_uv > self.current_ddr_uv {
-                self.apply_ddr_voltage(target_ddr_uv, hw)?;
-            }
+        if target_hz != self.current_hz {
             self.apply_ddr_clock(target_hz, hw)?;
-            if target_ddr_uv < self.current_ddr_uv {
-                self.apply_ddr_voltage(target_ddr_uv, hw)?;
-            }
+            self.verify_rails(hw, required_logic)?;
+        }
+        if target_ddr_uv < self.current_ddr_uv {
+            self.apply_ddr_voltage(target_ddr_uv, hw)?;
+        }
+        Ok(())
+    }
+
+    fn verify_rails<H: DmcHardware>(
+        &mut self,
+        hw: &mut H,
+        required_uv: u32,
+    ) -> Result<(), DmcError> {
+        self.current_ddr_uv = hw.get_ddr_uv().inspect_err(|_| self.faulted = true)?;
+        let actual_uv = hw.get_logic_uv().inspect_err(|_| self.faulted = true)?;
+        self.last_logic_uv = actual_uv;
+        if actual_uv < required_uv {
+            return Err(DmcError::LogicRailTooLow {
+                required_uv,
+                actual_uv,
+            });
         }
         Ok(())
     }
@@ -770,6 +785,8 @@ mod tests {
         ddr_uv: u32,
         logic_uv: u32,
         ops: Vec<DmcOp>,
+        ddr_error: Option<DmcError>,
+        logic_error: Option<DmcError>,
         fail_clock_on: Option<u64>,
         mismatch_clock_on: Option<u64>,
         fail_ddr_uv_on: Option<u32>,
@@ -783,6 +800,8 @@ mod tests {
                 ddr_uv,
                 logic_uv,
                 ops: Vec::new(),
+                ddr_error: None,
+                logic_error: None,
                 fail_clock_on: None,
                 mismatch_clock_on: None,
                 fail_ddr_uv_on: None,
@@ -806,7 +825,7 @@ mod tests {
             Ok(())
         }
         fn get_ddr_uv(&mut self) -> Result<u32, DmcError> {
-            Ok(self.ddr_uv)
+            self.ddr_error.map_or(Ok(self.ddr_uv), Err)
         }
         fn set_ddr_uv(&mut self, uv: u32) -> Result<u32, DmcError> {
             if self.fail_ddr_uv_on == Some(uv) {
@@ -823,7 +842,7 @@ mod tests {
             Ok(uv)
         }
         fn get_logic_uv(&mut self) -> Result<u32, DmcError> {
-            Ok(self.logic_uv)
+            self.logic_error.map_or(Ok(self.logic_uv), Err)
         }
     }
 
@@ -996,6 +1015,50 @@ mod tests {
             ctrl.set_frequency(528_000_000, Some(40_000), &mut hw),
             Err(DmcError::FaultedLatched)
         );
+    }
+
+    #[test]
+    fn losing_either_rail_to_dvs_latches_before_the_first_write() {
+        for logic in [true, false] {
+            let adv = [AdvertisedRates::Discrete(vec![
+                528_000_000,
+                1_560_000_000,
+                2_736_000_000,
+            ])];
+            let mut ctrl = Rk3576DmcController::new(
+                rock4d_dmc_table(),
+                &adv,
+                true,
+                true,
+                1_560_000_000,
+                750_000,
+                750_000,
+                None,
+            );
+            let mut hw = MockDmcHw::new(1_560_000_000, 750_000, 750_000);
+            if logic {
+                hw.logic_error = Some(DmcError::ExternalDvs);
+            } else {
+                hw.ddr_error = Some(DmcError::ExternalDvs);
+            }
+            assert_eq!(
+                ctrl.set_frequency(2_736_000_000, Some(40_000), &mut hw),
+                Err(DmcError::ExternalDvs)
+            );
+            let snap = ctrl.snapshot(&mut hw, Some(40_000));
+            assert!(snap.faulted);
+            assert_eq!(
+                (snap.ddr_error, snap.logic_error),
+                (hw.ddr_error, hw.logic_error)
+            );
+            hw.ddr_error = None;
+            hw.logic_error = None;
+            assert_eq!(
+                ctrl.set_frequency(2_736_000_000, Some(40_000), &mut hw),
+                Err(DmcError::FaultedLatched)
+            );
+            assert!(hw.ops.is_empty());
+        }
     }
 
     #[test]

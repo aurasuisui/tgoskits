@@ -58,35 +58,40 @@ impl RockchipPinCtrl {
 #[cfg(feature = "pwm")]
 mod cv181x_clock;
 
+/// Public telemetry snapshot consumed by StarryOS `/sys/class/devfreq/dmc`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DmcSnapshot {
+    pub cur_freq_hz: u64,
+    pub available_frequencies_hz: alloc::vec::Vec<u64>,
+    pub min_freq_hz: u64,
+    pub max_freq_hz: u64,
+    pub vdd_ddr_uv: u32,
+    pub vdd_logic_uv: u32,
+    /// Only on_vsel identifies a rail whose numeric voltage is currently valid.
+    pub ddr_source: &'static str,
+    pub logic_source: &'static str,
+    pub temp_mc: Option<i32>,
+    pub scaling_mode: &'static str,
+    pub governor: &'static str,
+    pub sip_version: Option<u32>,
+    pub faulted: bool,
+}
+
+/// Public control errors mapped to Linux errnos in `/sys/class/devfreq/dmc`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmcControlError {
+    Unavailable,
+    ReadOnly,
+    InvalidFrequency,
+    HardwareFailure,
+}
+
 #[cfg(feature = "rk3576-dmc")]
 pub use rockchip::rk3576_dmc as dmc;
 
 #[cfg(not(feature = "rk3576-dmc"))]
 pub mod dmc {
-    use alloc::vec::Vec;
-
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct DmcSnapshot {
-        pub cur_freq_hz: u64,
-        pub available_frequencies_hz: Vec<u64>,
-        pub min_freq_hz: u64,
-        pub max_freq_hz: u64,
-        pub vdd_ddr_uv: u32,
-        pub vdd_logic_uv: u32,
-        pub temp_mc: Option<i32>,
-        pub scaling_mode: &'static str,
-        pub governor: &'static str,
-        pub sip_version: Option<u32>,
-        pub faulted: bool,
-    }
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum DmcControlError {
-        Unavailable,
-        ReadOnly,
-        InvalidFrequency,
-        HardwareFailure,
-    }
+    pub use super::{DmcControlError, DmcSnapshot};
 
     pub fn is_present() -> bool {
         false

@@ -5,7 +5,7 @@
 //! - `/sys/devices/virtual/devfreq/dmc/`:
 //!   - Read-only (`0o444`): `cur_freq`, `available_frequencies`, `min_freq`,
 //!     `max_freq`, `governor`, `vdd_ddr_uv`, `vdd_logic_uv`, `temp_mc`,
-//!     `scaling_mode`, `sip_version`
+//!     `scaling_mode`, `sip_version`, `vdd_ddr_source`, `vdd_logic_source`, `faulted`
 //!   - Writable (`0o644`, `CAP_SYS_ADMIN` required): `userspace/set_freq`
 //!     (returns `EPERM` without `CAP_SYS_ADMIN`, `EOPNOTSUPP` in Stage-A
 //!     read-only mode, `EINVAL` on unadvertised/malformed frequencies).
@@ -201,6 +201,7 @@ pub(super) fn virtual_dir_with(
             "vdd_ddr_uv",
             ro_attr(fs.clone(), move || {
                 let s = b.snapshot().ok_or(VfsError::Io)?;
+                if s.ddr_source != "on_vsel" { return Err(VfsError::Io); }
                 Ok(format!("{}\n", s.vdd_ddr_uv))
             }),
         );
@@ -211,6 +212,7 @@ pub(super) fn virtual_dir_with(
             "vdd_logic_uv",
             ro_attr(fs.clone(), move || {
                 let s = b.snapshot().ok_or(VfsError::Io)?;
+                if s.logic_source != "on_vsel" { return Err(VfsError::Io); }
                 Ok(format!("{}\n", s.vdd_logic_uv))
             }),
         );
@@ -250,6 +252,18 @@ pub(super) fn virtual_dir_with(
         );
     }
 
+    for name in ["vdd_ddr_source", "vdd_logic_source", "faulted"] {
+        let b = backend.clone();
+        dmc_dir.add(name, ro_attr(fs.clone(), move || {
+            let s = b.snapshot().ok_or(VfsError::Io)?;
+            let text = match name {
+                "vdd_ddr_source" => s.ddr_source,
+                "vdd_logic_source" => s.logic_source,
+                _ => if s.faulted { "1" } else { "0" },
+            };
+            Ok(format!("{text}\n"))
+        }));
+    }
     let mut userspace = DirMapping::new();
     {
         let b = backend;
@@ -317,6 +331,8 @@ mod tests {
                     max_freq_hz: 2_736_000_000,
                     vdd_ddr_uv: 750_000,
                     vdd_logic_uv: 750_000,
+                    ddr_source: "on_vsel",
+                    logic_source: "on_vsel",
                     temp_mc: Some(41_500),
                     scaling_mode: if active { "active" } else { "read-only" },
                     governor: if active { "userspace" } else { "readonly" },

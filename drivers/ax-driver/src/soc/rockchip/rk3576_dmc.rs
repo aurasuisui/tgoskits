@@ -24,7 +24,7 @@
 //! - **Stage B (opt-in active scaling)**: gated behind BOTH the explicit
 //!   `dmc.scaling=1` bootarg AND BL31 trained-rate intersection (`>= 2` DTB
 //!   OPPs matching `CLOCK_DESCRIBE_RATES(550)`) AND `vdd_logic_s0 >= 750 mV`
-//!   AND software-writable `DCDC_REG10`. Never writes `DCDC_REG7`.
+//!   AND trusted software selectors on both rails. Never writes `DCDC_REG7`.
 
 #![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 
@@ -61,41 +61,39 @@ use rockchip_soc::rk3576::{
     },
 };
 
+use super::rk806_i2c::{BuckStatus, Rk806Buck, Rk806Error};
 #[cfg(target_arch = "aarch64")]
 use crate::register::ProbeFdt;
+pub use crate::soc::{DmcControlError, DmcSnapshot};
 #[cfg(target_arch = "aarch64")]
 use crate::soc::{
     rockchip::{
         otp,
-        rk806_i2c::{self, DEFAULT_MAX_STEP_UV, Rk806Buck, Rk806RailHandle},
+        rk806_i2c::{self, DEFAULT_MAX_STEP_UV, Rk806RailHandle},
         thermal,
     },
     scmi,
 };
 
-/// Public telemetry snapshot consumed by StarryOS `/sys/class/devfreq/dmc`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DmcSnapshot {
-    pub cur_freq_hz: u64,
-    pub available_frequencies_hz: Vec<u64>,
-    pub min_freq_hz: u64,
-    pub max_freq_hz: u64,
-    pub vdd_ddr_uv: u32,
-    pub vdd_logic_uv: u32,
-    pub temp_mc: Option<i32>,
-    pub scaling_mode: &'static str,
-    pub governor: &'static str,
-    pub sip_version: Option<u32>,
-    pub faulted: bool,
+fn rails_trusted(ddr: BuckStatus, logic: BuckStatus) -> bool {
+    ddr.active_uv(Rk806Buck::Buck10).is_ok() && logic.active_uv(Rk806Buck::Buck7).is_ok()
 }
 
-/// Public control errors mapped to Linux errnos in `/sys/class/devfreq/dmc`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DmcControlError {
-    Unavailable,
-    ReadOnly,
-    InvalidFrequency,
-    HardwareFailure,
+fn voltage_error(err: Rk806Error) -> DmcError {
+    match err {
+        Rk806Error::RailDvsControlled(_) => DmcError::ExternalDvs,
+        Rk806Error::RailDisabled(_) => DmcError::RailDisabled,
+        _ => DmcError::VoltageReadFailed,
+    }
+}
+
+fn rail_source(err: Option<DmcError>) -> &'static str {
+    match err {
+        None => "on_vsel",
+        Some(DmcError::ExternalDvs) => "external_dvs",
+        Some(DmcError::RailDisabled) => "disabled",
+        Some(_) => "unavailable",
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -189,6 +187,8 @@ fn to_public_snapshot(snap: rockchip_soc::rk3576::dmc::DmcSnapshot) -> DmcSnapsh
         max_freq_hz: snap.max_freq_hz,
         vdd_ddr_uv: snap.vdd_ddr_uv,
         vdd_logic_uv: snap.vdd_logic_uv,
+        ddr_source: rail_source(snap.ddr_error),
+        logic_source: rail_source(snap.logic_error),
         temp_mc: snap.temp_mc,
         scaling_mode: snap.mode.as_str(),
         governor: snap.mode.governor_str(),
@@ -248,9 +248,7 @@ impl DmcHardware for Rk3576DmcHw {
     }
 
     fn get_ddr_uv(&mut self) -> Result<u32, DmcError> {
-        self.ddr_rail
-            .read_uv_readonly()
-            .map_err(|_| DmcError::VoltageReadFailed)
+        self.ddr_rail.read_uv_readonly().map_err(voltage_error)
     }
 
     fn set_ddr_uv(&mut self, uv: u32) -> Result<u32, DmcError> {
@@ -261,9 +259,7 @@ impl DmcHardware for Rk3576DmcHw {
     }
 
     fn get_logic_uv(&mut self) -> Result<u32, DmcError> {
-        self.logic_rail
-            .read_uv_readonly()
-            .map_err(|_| DmcError::VoltageReadFailed)
+        self.logic_rail.read_uv_readonly().map_err(voltage_error)
     }
 }
 
@@ -494,11 +490,7 @@ fn probe_dmc(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         let ddr_status = ddr_rail.read_status().map_err(|err| {
             OnProbeError::other(format!("rk3576-dmc DCDC_REG10 read failed: {err:?}"))
         })?;
-        if !ddr_status.enabled {
-            return Err(OnProbeError::other("rk3576-dmc DCDC_REG10 is disabled"));
-        }
-        let ddr_rail_writable = !ddr_status.dvs_controlled;
-        let boot_logic_uv = logic_rail.read_uv_readonly().map_err(|err| {
+        let logic_status = logic_rail.read_status().map_err(|err| {
             OnProbeError::other(format!("rk3576-dmc DCDC_REG7 read failed: {err:?}"))
         })?;
 
@@ -516,10 +508,10 @@ fn probe_dmc(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             table,
             &advertised,
             scaling_requested,
-            ddr_rail_writable,
+            rails_trusted(ddr_status, logic_status),
             boot_hz,
             ddr_status.uv,
-            boot_logic_uv,
+            logic_status.uv,
             sip_version,
         );
         let mode = ctrl.mode();
@@ -535,9 +527,10 @@ fn probe_dmc(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         }
         info!(
             "rk3576-dmc: initialized mode={} scmi_rate={boot_hz} Hz sip_ver={sip_version:?} \
-             sip_rate={sip_rate:?} vdd_ddr={} uV vdd_logic={boot_logic_uv} uV",
+             sip_rate={sip_rate:?} ddr_active_uv={:?} logic_active_uv={:?}",
             mode.as_str(),
-            ddr_status.uv
+            ddr_status.active_uv(Rk806Buck::Buck10),
+            logic_status.active_uv(Rk806Buck::Buck7)
         );
         Ok(())
     })();
@@ -658,6 +651,65 @@ mod tests {
         assert_eq!(
             decode_sip_dram_rate([2_736_000_000, 0, 0, 0, 0, 0, 0, 0]),
             Some(2_736_000_000)
+        );
+    }
+
+    #[test]
+    fn external_dvs_blocks_stage_b_despite_sufficient_on_vsel() {
+        let sw = BuckStatus {
+            enabled: true,
+            dvs_controlled: false,
+            selector: 40,
+            uv: 750_000,
+        };
+        let dvs = BuckStatus {
+            dvs_controlled: true,
+            ..sw
+        };
+        assert!(rails_trusted(sw, sw));
+        assert!(!rails_trusted(dvs, sw));
+        let fdt = Fdt::from_bytes(ROCK4D_DTB).unwrap();
+        let table = parse_dmc_opp_table(
+            &fdt,
+            fdt.get_by_path("/dmc-opp-table").unwrap().as_node(),
+            550_000,
+            1_200_000,
+            550_000,
+            800_000,
+            0,
+            OtpOppInfo::default(),
+        )
+        .unwrap();
+        let rates = [AdvertisedRates::Discrete(alloc::vec![
+            528_000_000,
+            1_560_000_000,
+            2_736_000_000
+        ])];
+        let mut ctrl = Rk3576DmcController::new(
+            table,
+            &rates,
+            true,
+            rails_trusted(sw, dvs),
+            1_560_000_000,
+            sw.uv,
+            dvs.uv,
+            None,
+        );
+        let mut hw = MockDmcHw {
+            hz: 1_560_000_000,
+            ddr_uv: sw.uv,
+            logic_uv: dvs.uv,
+        };
+        assert_eq!(
+            ctrl.set_frequency(2_736_000_000, Some(40_000), &mut hw),
+            Err(DmcError::ReadOnlyMode)
+        );
+        assert_eq!((hw.hz, hw.ddr_uv), (1_560_000_000, 750_000));
+        assert_eq!(
+            rail_source(Some(voltage_error(
+                dvs.active_uv(Rk806Buck::Buck7).unwrap_err()
+            ))),
+            "external_dvs"
         );
     }
 
