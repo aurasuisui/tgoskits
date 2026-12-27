@@ -162,6 +162,12 @@ rk3576-cpufreq = [
     "rockchip-scmi",
     "dep:rdif-cpufreq",
 ]
+# RK3576 (ROCK 4D) DMC read-only DDR clock and voltage telemetry.
+rk3576-dmc = [
+    "dep:ax-lazyinit",
+    "rockchip-scmi",
+    "dep:smccc",
+]
 rockchip-pm = ["rockchip-soc", "dep:rdif-power", "dep:rockchip-pm"]
 list-pci-devices = ["pci"]
 pci-list-devices = ["list-pci-devices"]
