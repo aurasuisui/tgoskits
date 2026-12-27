@@ -434,6 +434,7 @@ struct CoreSchedulerState {
     next_waiter_id: u64,
     waiters: VecDeque<WaiterEntry>,
     reservation_epochs: [Option<u64>; RKNPU_MAX_CORES],
+    released_ns: [u64; RKNPU_MAX_CORES],
     waker: Option<SchedWaker>,
 }
 
@@ -445,6 +446,7 @@ impl CoreSchedulerState {
             next_waiter_id: 1,
             waiters: VecDeque::new(),
             reservation_epochs: [None; RKNPU_MAX_CORES],
+            released_ns: [0; RKNPU_MAX_CORES],
             waker: None,
         }
     }
@@ -495,6 +497,8 @@ impl CoreSchedulerState {
 pub struct Admission {
     pub queued: bool,
     pub wait_ns: u64,
+    /// Drop entry to queued single-core claim, when release fell inside the wait.
+    pub handoff_ns: Option<u64>,
     pub queue_timeout: bool,
     pub fault: bool,
 }
@@ -606,7 +610,8 @@ impl<'a> CoreLease<'a> {
 
 impl Drop for CoreLease<'_> {
     fn drop(&mut self) {
-        let elapsed_ns = (self.clock)().saturating_sub(self.acquired_at_ns);
+        let released = (self.clock)();
+        let elapsed_ns = released.saturating_sub(self.acquired_at_ns);
         // End metering before a successor can take over the same core.
         #[cfg(any(target_arch = "aarch64", test))]
         drop(self.execution.take());
@@ -624,6 +629,11 @@ impl Drop for CoreLease<'_> {
         let waker = {
             let mut sched = self.runtime.scheduler.lock();
             sched.busy_mask &= !self.acquired_mask;
+            for (idx, stamp) in sched.released_ns.iter_mut().enumerate() {
+                if self.acquired_mask & core_mask_for_index(idx) != 0 {
+                    *stamp = released;
+                }
+            }
             self.runtime.bump_sched_seq(buckets);
             sched.waker.clone()
         };
@@ -1097,7 +1107,18 @@ impl RknpuRuntime {
                             extra_wake_buckets |= SCHED_ALL_BUCKETS_MASK;
                         }
                         guard.disarm();
-                        return self.build_lease(sched, acquired, extra_wake_buckets, epoch, clock);
+                        let handoff = if acquired.is_power_of_two() {
+                            let released = sched.released_ns[acquired.trailing_zeros() as usize];
+                            (released != 0 && released >= wait_start_ns)
+                                .then(|| now.checked_sub(released))
+                                .flatten()
+                        } else {
+                            None
+                        };
+                        let lease =
+                            self.build_lease(sched, acquired, extra_wake_buckets, epoch, clock)?;
+                        metrics.handoff_ns = handoff;
+                        return Ok(lease);
                     }
                     let extra_wake = if extra_wake_buckets != 0 {
                         self.bump_sched_seq(extra_wake_buckets);
@@ -4317,6 +4338,7 @@ mod tests {
                 STEP.wait(); // release the holder
                 STEP.wait(); // sequence visible, explicit wake paused
                 assert!(ready());
+                NOW.store(120, Ordering::Relaxed);
                 true
             }
             fn wait_scheduler(&mut self, _: usize, _: u64, _: u64, _: &dyn Fn() -> bool) {
@@ -4344,15 +4366,17 @@ mod tests {
             drop(first);
         });
         STEP.wait();
+        let mut metrics = Admission::default();
         let second = rt
-            .acquire_measured_with_waiter(1, false, 10, clock, &mut Head, &mut Admission::default())
+            .acquire_measured_with_waiter(1, false, 10, clock, &mut Head, &mut metrics)
             .unwrap();
-        NOW.store(300, Ordering::Relaxed);
+        NOW.store(320, Ordering::Relaxed);
         drop(second);
         let partial = rt.telemetry_snapshot();
         let early_wakes = wakes();
         STEP.wait();
         holder.join().unwrap();
+        assert_eq!(metrics.handoff_ns, Some(20));
         assert_eq!(partial.per_core_busy_ns[0], 300);
         assert_eq!(early_wakes, initial + 1);
         assert_eq!(wakes(), initial + 2);

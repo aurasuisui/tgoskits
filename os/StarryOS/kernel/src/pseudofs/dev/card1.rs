@@ -209,6 +209,58 @@ static NPU_SCHED_WQ: [WaitQueue; rknpu::SCHED_WAIT_BUCKETS] = [
     WaitQueue::new(),
 ];
 
+// Diagnostics only. Counters do not participate in wakeup or admission.
+#[repr(align(64))]
+struct WaitCounters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    parks: AtomicU64,
+    samples: AtomicU64,
+    delay_ns: AtomicU64,
+}
+
+impl WaitCounters {
+    const fn new() -> Self {
+        Self {
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            parks: AtomicU64::new(0),
+            samples: AtomicU64::new(0),
+            delay_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn record_parks(&self, count: u64) {
+        if count != 0 {
+            self.parks.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    fn record_delay(&self, elapsed: u64) {
+        self.delay_ns.fetch_add(elapsed, Ordering::Relaxed);
+        self.samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn append(&self, out: &mut alloc::string::String, name: &str) {
+        use core::fmt::Write;
+        let _ = writeln!(
+            out,
+            "{name}_probe_hits: {}\n{name}_probe_misses: {}\n{name}_parks: \
+             {}\n{name}_delay_samples: {}\n{name}_delay_ns_total: {}",
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+            self.parks.load(Ordering::Relaxed),
+            self.samples.load(Ordering::Relaxed),
+            self.delay_ns.load(Ordering::Relaxed)
+        );
+    }
+}
+
+static IRQ_WAITS: WaitCounters = WaitCounters::new();
+static FIFO_WAITS: WaitCounters = WaitCounters::new();
+static IRQ_PUBLISHED_NS: [AtomicU64; RKNPU_MAX_CORES] =
+    [const { AtomicU64::new(0) }; RKNPU_MAX_CORES];
+
 /// Lock-free IRQ and WaitQueue registration snapshot exported via `/proc/rknpu`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RknpuIrqStats {
@@ -268,6 +320,8 @@ pub(crate) fn format_rknpu_proc_status(
     } else {
         out.push_str("opp_available: false\n");
     }
+    IRQ_WAITS.append(&mut out, "irq");
+    FIFO_WAITS.append(&mut out, "fifo");
     out
 }
 
@@ -322,7 +376,17 @@ fn handle_rknpu_irq_event(
 }
 
 fn rknpu_irq_handler(core_idx: usize) -> ax_runtime::hal::irq::IrqReturn {
-    handle_rknpu_irq_event(core_idx, rknpu::ack_irq_from_isr(core_idx))
+    let status = rknpu::ack_irq_from_isr(core_idx);
+    if status.is_some()
+        && let Some(stamp) = IRQ_PUBLISHED_NS.get(core_idx)
+    {
+        // The status Release below publishes this diagnostic timestamp.
+        stamp.store(
+            ax_runtime::hal::time::monotonic_time_nanos(),
+            Ordering::Relaxed,
+        );
+    }
+    handle_rknpu_irq_event(core_idx, status)
 }
 
 // A failed fixed request has already been detached by the IRQ registry.
@@ -408,6 +472,7 @@ struct SubmitWaitState {
 // Probe again every 16th eligible job after a miss. A hit keeps the fast
 // path enabled. These counters are advisory, not synchronization primitives.
 fn short_probe(
+    counters: &WaitCounters,
     skip: &AtomicU32,
     now: u64,
     deadline: u64,
@@ -427,10 +492,12 @@ fn short_probe(
             break;
         }
         if ready() {
+            counters.hits.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         core::hint::spin_loop();
     }
+    counters.misses.fetch_add(1, Ordering::Relaxed);
     skip.store(15, Ordering::Relaxed);
     false
 }
@@ -529,13 +596,24 @@ impl CoreCompletionWaiter for Card1SubmitWaiter<'_> {
                 }
             }
         }
+        IRQ_PUBLISHED_NS[core_idx].store(0, Ordering::Relaxed);
         NPU_IRQ_STATUS[core_idx].store(0, Ordering::Release);
     }
 
     fn take_irq_status(&mut self, core_idx: usize) -> u32 {
-        NPU_IRQ_STATUS
+        let status = NPU_IRQ_STATUS
             .get(core_idx)
-            .map_or(0, |slot| slot.swap(0, Ordering::AcqRel))
+            .map_or(0, |slot| slot.swap(0, Ordering::AcqRel));
+        if status != 0 {
+            let published = IRQ_PUBLISHED_NS[core_idx].load(Ordering::Relaxed);
+            if published != 0
+                && let Some(elapsed) =
+                    ax_runtime::hal::time::monotonic_time_nanos().checked_sub(published)
+            {
+                IRQ_WAITS.record_delay(elapsed);
+            }
+        }
+        status
     }
 
     fn wait_for_cores(
@@ -574,6 +652,7 @@ impl CoreCompletionWaiter for Card1SubmitWaiter<'_> {
             && active_count == 1
             && self.state.prefer_short_wait
             && short_probe(
+                &IRQ_WAITS,
                 &self.state.completion_skip,
                 now_ns,
                 deadline.expires_at_ns(),
@@ -642,7 +721,7 @@ impl CoreCompletionWaiter for Card1SubmitWaiter<'_> {
         for token in tokens.into_iter().flatten() {
             let _ = scheduler::sync::irq::quiesce_irq_wait(token);
         }
-        result.expect("IRQ wait must satisfy scheduler invariants");
+        IRQ_WAITS.record_parks(result.expect("IRQ wait must satisfy scheduler invariants"));
 
         if occupied {
             crate::task::yield_now();
@@ -668,6 +747,7 @@ impl SubmitWaiter for Card1SubmitWaiter<'_> {
         self.state.prefer_short_wait
             && core::mem::take(&mut self.handoff_available)
             && short_probe(
+                &FIFO_WAITS,
                 &self.state.handoff_skip,
                 now_ns,
                 deadline_ns,
@@ -689,13 +769,14 @@ impl SubmitWaiter for Card1SubmitWaiter<'_> {
             return;
         };
         let wake_deadline = MonotonicDeadline::from_duration(Duration::from_nanos(deadline_ns));
-        wait_for_publication(
+        let parks = wait_for_publication(
             wake_deadline,
             ready,
             ax_runtime::hal::time::monotonic_time_nanos,
             |deadline, predicate| wq.wait_once_until_deadline(deadline, predicate),
         )
         .expect("FIFO wait must satisfy scheduler invariants");
+        FIFO_WAITS.record_parks(parks);
     }
 
     fn wait_scheduler_fallback(&mut self, spin_iters: u64, elapsed_ns: u64) {
@@ -1406,6 +1487,9 @@ impl Card1File {
         let result = unsafe {
             rknpu::submit_rawio_blocking(&mut driver_args, &mut tasks, &mut waiter, &mut admission)
         };
+        if let Some(delay) = admission.handoff_ns {
+            FIFO_WAITS.record_delay(delay);
+        }
         if (admission.queue_timeout || admission.fault)
             && ACTIVE_MONITORS.load(core::sync::atomic::Ordering::Acquire) != 0
         {
@@ -3126,8 +3210,10 @@ mod tests {
     #[test]
     fn bounded_probe_limits_time_and_iterations_and_rearms() {
         let skip = AtomicU32::new(0);
+        let counters = WaitCounters::new();
         let mut polls = 0;
         assert!(!short_probe(
+            &counters,
             &skip,
             20,
             24,
@@ -3140,12 +3226,21 @@ mod tests {
         ));
         assert_eq!(polls, 4);
         for _ in 0..15 {
-            assert!(!short_probe(&skip, 0, 5, 2, || panic!(), || panic!()));
+            assert!(!short_probe(
+                &counters,
+                &skip,
+                0,
+                5,
+                2,
+                || panic!(),
+                || panic!()
+            ));
         }
-        assert!(short_probe(&skip, 0, 5, 2, || 1, || true));
+        assert!(short_probe(&counters, &skip, 0, 5, 2, || 1, || true));
         assert_eq!(skip.load(Ordering::Relaxed), 0);
         polls = 0;
         assert!(!short_probe(
+            &counters,
             &skip,
             0,
             100,
@@ -3158,7 +3253,17 @@ mod tests {
         ));
         assert_eq!(polls, 64);
         skip.store(0, Ordering::Relaxed);
-        assert!(!short_probe(&skip, 0, 100, 4, || 4, || panic!()));
+        assert!(!short_probe(&counters, &skip, 0, 100, 4, || 4, || panic!()));
+        counters.record_parks(2);
+        counters.record_parks(0);
+        counters.record_delay(42);
+        let mut status = alloc::string::String::new();
+        counters.append(&mut status, "irq");
+        assert_eq!(
+            status,
+            "irq_probe_hits: 1\nirq_probe_misses: 3\nirq_parks: 2\nirq_delay_samples: \
+             1\nirq_delay_ns_total: 42\n"
+        );
     }
 
     #[test]
@@ -3182,6 +3287,7 @@ mod tests {
                     barrier.wait();
                 };
                 let hit = short_probe(
+                    &WaitCounters::new(),
                     &AtomicU32::new(0),
                     0,
                     8,
@@ -3361,6 +3467,8 @@ mod tests {
             }),
         );
         assert!(rendered.contains("available: true\n"));
+        assert!(rendered.contains("irq_parks: "));
+        assert!(rendered.contains("fifo_delay_samples: "));
         assert!(rendered.contains("quarantined: false\n"));
         assert!(rendered.contains("sched_waker_registered: true\n"));
         assert!(rendered.contains("core0_irq_enabled: true\n"));
