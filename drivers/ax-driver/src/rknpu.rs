@@ -903,17 +903,24 @@ impl RknpuRuntime {
 
     fn build_lease<'a>(
         &'a self,
+        mut sched: ax_sync::RawSpinLockGuard<'a, CoreSchedulerState>,
         acquired_mask: u32,
-        total_busy_mask: u32,
+        extra_wake_buckets: u32,
         epoch: u64,
         clock: fn() -> u64,
     ) -> Result<CoreLease<'a>, Error> {
-        // Power may have failed and recovered after the reservation. Validate
-        // and start charging the actual mask atomically, before publishing it.
-        // Keep the scheduler lock across that validation and the promotion to
-        // an active lease, so a concurrent request can never reclaim a
-        // reservation that already began charging the meter.
-        let mut sched = self.scheduler.lock();
+        let total_busy_mask = sched.busy_mask;
+        // Promote under the claim lock unless a callback must run first.
+        // Revalidate the epoch even without a callback: the power worker
+        // publishes suspension under the activity lock independently.
+        if extra_wake_buckets != 0 {
+            self.bump_sched_seq(extra_wake_buckets);
+            if let Some(waker) = sched.waker.clone() {
+                drop(sched);
+                waker.wake(extra_wake_buckets);
+                sched = self.scheduler.lock();
+            }
+        }
         #[cfg(any(target_arch = "aarch64", test))]
         let execution = match &self.meter {
             Some(meter) => match meter.begin(acquired_mask, epoch) {
@@ -1022,18 +1029,7 @@ impl RknpuRuntime {
                 epoch,
                 &mut extra_wake_buckets,
             ) {
-                let busy_after = sched.busy_mask;
-                let extra_wake = if extra_wake_buckets != 0 {
-                    self.bump_sched_seq(extra_wake_buckets);
-                    sched.waker.clone().map(|w| (w, extra_wake_buckets))
-                } else {
-                    None
-                };
-                drop(sched);
-                if let Some((waker, buckets)) = extra_wake {
-                    waker.wake(buckets);
-                }
-                return self.build_lease(acquired, busy_after, epoch, clock);
+                return self.build_lease(sched, acquired, extra_wake_buckets, epoch, clock);
             }
             let extra_wake = if extra_wake_buckets != 0 {
                 self.bump_sched_seq(extra_wake_buckets);
@@ -1100,19 +1096,8 @@ impl RknpuRuntime {
                         if normalized_req == RKNPU_CORE_AUTO_MASK && !sched.waiters.is_empty() {
                             extra_wake_buckets |= SCHED_ALL_BUCKETS_MASK;
                         }
-                        let busy_after = sched.busy_mask;
-                        let extra_wake = if extra_wake_buckets != 0 {
-                            self.bump_sched_seq(extra_wake_buckets);
-                            sched.waker.clone().map(|w| (w, extra_wake_buckets))
-                        } else {
-                            None
-                        };
                         guard.disarm();
-                        drop(sched);
-                        if let Some((waker, buckets)) = extra_wake {
-                            waker.wake(buckets);
-                        }
-                        return self.build_lease(acquired, busy_after, epoch, clock);
+                        return self.build_lease(sched, acquired, extra_wake_buckets, epoch, clock);
                     }
                     let extra_wake = if extra_wake_buckets != 0 {
                         self.bump_sched_seq(extra_wake_buckets);
@@ -2264,6 +2249,34 @@ mod tests {
         drop(lease);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(rt.ensure_operational(), Err(Error::Quarantined));
+    }
+
+    #[test]
+    fn lease_promotion_runs_extra_wake_outside_claim_lock() {
+        let (rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let weak = Arc::downgrade(&rt);
+        let observed = Arc::new(AtomicU32::new(0));
+        let copy = observed.clone();
+        rt.set_sched_waker(SchedWaker::Dynamic(Arc::new(move |mask| {
+            let rt = weak.upgrade().unwrap();
+            let sched = rt
+                .scheduler
+                .try_lock()
+                .expect("waker must be outside the claim lock");
+            if sched.busy_mask == 1 {
+                assert_eq!(sched.reservation_epochs[0], Some(0));
+                copy.store(mask, Ordering::Relaxed);
+            }
+        })));
+        let mut sched = rt.scheduler.lock();
+        let acquired = rt.try_claim_locked(&mut sched, 1, None, 0).unwrap();
+        let lease = rt
+            .build_lease(sched, acquired, 2, 0, test_clock_nanos)
+            .unwrap();
+        assert_eq!(observed.load(Ordering::Relaxed), 2);
+        assert_eq!(rt.scheduler.lock().reservation_epochs[0], None);
+        drop(lease);
+        assert_eq!(rt.scheduler.lock().busy_mask, 0);
     }
 
     #[test]

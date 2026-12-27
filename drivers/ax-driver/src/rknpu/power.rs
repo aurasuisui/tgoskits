@@ -899,7 +899,7 @@ mod tests {
         control.hw.stale = false;
         let _restarted = start(&mut control, ACTIVE);
         assert!(matches!(
-            rt.build_lease(reserved, reserved, epoch, clock),
+            rt.build_lease(rt.scheduler.lock(), reserved, 0, epoch, clock),
             Err(Error::PowerSuspended)
         ));
         assert_eq!(rt.telemetry_snapshot().submit_total, 0);
@@ -927,7 +927,7 @@ mod tests {
         // Keep the old caller paused until the new caller has tried to claim the core.
         let fresh = rt.acquire_cores(1, true, 0, clock, &mut || {});
         assert!(matches!(
-            rt.build_lease(reserved, reserved, epoch, clock),
+            rt.build_lease(rt.scheduler.lock(), reserved, 0, epoch, clock),
             Err(Error::PowerSuspended)
         ));
         let fresh = fresh.expect("stale reservation blocked a fresh same-core request");
@@ -1732,7 +1732,7 @@ mod tests {
         );
         let seq_before = rt.sched_seq[0].load(Ordering::Acquire);
         assert!(matches!(
-            rt.build_lease(reserved, reserved, epoch, clock),
+            rt.build_lease(rt.scheduler.lock(), reserved, 0, epoch, clock),
             Err(Error::PowerSuspended)
         ));
         assert!(rt.sched_seq[0].load(Ordering::Acquire) > seq_before);
