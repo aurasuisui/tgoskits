@@ -142,7 +142,7 @@ pub struct RknpuMemSync {
     pub size: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct CoreSubmitState {
     core_idx: usize,
     slot_pos: usize,
@@ -518,7 +518,9 @@ pub fn submit_with_waiter<G>(
     }
 
     let use_core_num = active_core_count(core_mask);
-    let mut states = Vec::new();
+    let mut storage: [CoreSubmitState; RKNPU_MAX_CORES] = Default::default();
+    let states = &mut storage[..use_core_num];
+    let mut active = states.iter_mut();
     for core_idx in 0..RKNPU_MAX_CORES {
         if core_mask & core_mask_for_index(core_idx) == 0 {
             continue;
@@ -552,16 +554,13 @@ pub fn submit_with_waiter<G>(
         let task_end = task_start
             .checked_add(task_number)
             .ok_or(RknpuError::InvalidParameter)?;
-        states.push(CoreSubmitState {
+        *active.next().ok_or(RknpuError::InvalidParameter)? = CoreSubmitState {
             core_idx,
             slot_pos,
             task_iter: task_start,
             task_end,
-            current_start: 0,
-            current_number: 0,
-            current_int_mask: 0,
-            inflight: false,
-        });
+            ..Default::default()
+        };
     }
 
     if states.is_empty() {

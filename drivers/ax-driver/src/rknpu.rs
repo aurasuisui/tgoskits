@@ -589,14 +589,15 @@ struct CoreLease<'a> {
 }
 
 impl<'a> CoreLease<'a> {
-    fn cores_mut(&mut self) -> Vec<(usize, &mut RknpuCore)> {
-        let mut refs = Vec::new();
+    fn cores_mut(&mut self) -> heapless::Vec<(usize, &mut RknpuCore), RKNPU_MAX_CORES> {
+        let mut refs = heapless::Vec::new();
         for (core_idx, slot) in self.runtime.core_slots.iter().enumerate() {
             if self.acquired_mask & core_mask_for_index(core_idx) != 0 {
                 // SAFETY: `CoreLease` holds exclusive ownership of every `core_idx` bit
                 // in `acquired_mask`, enforced by `scheduler.busy_mask` and `slot.in_use`.
                 let core = unsafe { &mut *slot.core.get() };
-                refs.push((core_idx, core));
+                // Each distinct hardware mask bit contributes at most one slot.
+                assert!(refs.push((core_idx, core)).is_ok());
             }
         }
         refs
@@ -609,6 +610,11 @@ impl Drop for CoreLease<'_> {
         // End metering before a successor can take over the same core.
         #[cfg(any(target_arch = "aarch64", test))]
         drop(self.execution.take());
+        // A probing head can claim immediately after the Release sequence
+        // update, before the explicit wake. Publish busy time to both paths.
+        self.runtime
+            .telemetry
+            .record_release(self.acquired_mask, elapsed_ns);
         for (core_idx, slot) in self.runtime.core_slots.iter().enumerate() {
             if self.acquired_mask & core_mask_for_index(core_idx) != 0 {
                 slot.in_use.store(false, Ordering::Release);
@@ -625,9 +631,6 @@ impl Drop for CoreLease<'_> {
         if let Some(hook) = self.after_publish {
             hook();
         }
-        self.runtime
-            .telemetry
-            .record_release(self.acquired_mask, elapsed_ns);
         if let Some(waker) = waker {
             waker.wake(buckets);
         }
@@ -2261,6 +2264,43 @@ mod tests {
         drop(lease);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(rt.ensure_operational(), Err(Error::Quarantined));
+    }
+
+    #[test]
+    fn inline_submit_storage_maps_high_core_and_full_rk3588_mask() {
+        let (rt, pages) = build_mock_runtime(RknpuType::Rk3588, Vec::new());
+        for mask in [4, 7] {
+            let (mut args, [task]) = single_core_submit(mask, 100, 0);
+            let mut tasks = [task; 3];
+            if mask == 7 {
+                args.task_number = 3;
+                for i in 0..3 {
+                    args.subcore_task[2 + i].task_start = i as u32;
+                    args.subcore_task[2 + i].task_number = 1;
+                }
+            }
+            let mut launched = 0;
+            rt.submit_with_clock(&mut args, &mut tasks, false, test_clock_nanos, &mut || {
+                for (idx, page) in pages.iter().enumerate() {
+                    if page.interrupt_mask() != 0 {
+                        launched |= 1u32 << idx;
+                        page.set_interrupt_status(1);
+                    }
+                }
+            })
+            .unwrap();
+            assert_eq!(launched, mask);
+            // Mock pages do not implement the hardware write-to-clear effect.
+            for page in &pages {
+                page.set_interrupt_status(0);
+            }
+            assert!(
+                tasks[..mask.count_ones() as usize]
+                    .iter()
+                    .all(|task| task.int_status == 3)
+            );
+        }
+        assert_eq!(rt.telemetry_snapshot().per_core_completed, [1, 1, 2]);
     }
 
     #[test]
@@ -4262,7 +4302,7 @@ mod tests {
             fn try_short_handoff(&mut self, _: u64, _: u64, ready: &dyn Fn() -> bool) -> bool {
                 assert!(!ready());
                 STEP.wait(); // release the holder
-                STEP.wait(); // sequence visible, release accounting paused
+                STEP.wait(); // sequence visible, explicit wake paused
                 assert!(ready());
                 true
             }
@@ -4300,7 +4340,7 @@ mod tests {
         let early_wakes = wakes();
         STEP.wait();
         holder.join().unwrap();
-        assert_eq!(partial.per_core_busy_ns[0], 200);
+        assert_eq!(partial.per_core_busy_ns[0], 300);
         assert_eq!(early_wakes, initial + 1);
         assert_eq!(wakes(), initial + 2);
         let end = rt.telemetry_snapshot();
