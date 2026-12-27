@@ -801,6 +801,52 @@ mod tests {
     }
 
     #[test]
+    fn policy_activity_rejects_resume_between_epoch_and_counters() {
+        use super::super::{RknpuRuntime, sample_policy_activity};
+        let (mut rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let mut control = governor();
+        Arc::get_mut(&mut rt).unwrap().meter = Some(control.meter.clone());
+        let _worker = start(&mut control, ACTIVE);
+        control.meter.activity.lock().suspension_epoch = 7;
+        let sample = || sample_policy_activity(&rt, 4, RknpuRuntime::telemetry_snapshot);
+        let initial = sample().unwrap();
+        assert_eq!(
+            (initial.epoch, initial.completed, initial.busy_ns),
+            (7, 0, 0)
+        );
+        for _ in 0..31 {
+            rt.telemetry.record_completion(1);
+        }
+        rt.telemetry.record_release(1, 49_900_000);
+        NOW.set(100_000_000);
+        let mixed = sample_policy_activity(&rt, 4, |runtime| {
+            control.hw.stale = true;
+            assert_eq!(
+                control.request(IDLE.hz, |_| unreachable!()),
+                Err(Error::InvalidData)
+            );
+            assert!(sample().is_none());
+            control.hw.stale = false;
+            let _worker = start(&mut control, ACTIVE);
+            let lease = runtime
+                .acquire_cores(1, true, 0, clock, &mut || {})
+                .unwrap();
+            NOW.set(100_100_000);
+            runtime.telemetry.record_completion(1);
+            drop(lease);
+            runtime.telemetry_snapshot()
+        });
+        assert!(mixed.is_none(), "mixed epoch sample: {mixed:?}");
+        let fresh = sample().unwrap();
+        assert_eq!(
+            (fresh.epoch, fresh.completed, fresh.busy_ns),
+            (8, 32, 50_000_000)
+        );
+        rt.quarantine();
+        assert!(sample().is_none());
+    }
+
+    #[test]
     fn suspension_wins_over_contention_and_queue_deadline() {
         let (mut rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
         let mut control = governor();

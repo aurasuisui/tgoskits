@@ -707,6 +707,24 @@ fn demand_floor(
     eligible.last().map(|opp| opp.frequency_hz)
 }
 
+fn with_guest_floor(
+    target: Option<u64>,
+    guest_floor: Option<u64>,
+    current: u64,
+    opps: &[OperatingPoint],
+) -> Option<u64> {
+    match (target, guest_floor) {
+        (Some(policy), Some(guest)) => Some(policy.max(guest)),
+        // No host decision means hold, including read-only wakes during a
+        // load window. A guest may raise this floor, never override a cap.
+        (None, Some(guest)) => {
+            let held = fixed_target(current, opps).max(guest);
+            (held != current).then_some(held)
+        }
+        (policy, None) => policy,
+    }
+}
+
 fn target_frequency(
     driver: &mut rdif_cpufreq::CpuFreq,
     state: &DomainState,
@@ -740,11 +758,7 @@ fn target_frequency(
         }
     };
     let guest_floor = guest_floor_with_reference(guest_hints, domain_index, &opps, &reference_opps);
-    let target = match (target, guest_floor) {
-        (Some(policy), Some(guest)) => Some(policy.max(guest)),
-        (None, Some(guest)) => Some(guest),
-        (policy, None) => policy,
-    };
+    let target = with_guest_floor(target, guest_floor, current, &opps);
     let fixed_adjustment = match (state.policy, target) {
         (Policy::Fixed(requested), Some(applied)) if applied != requested => {
             Some((requested, applied))
@@ -1202,6 +1216,57 @@ mod tests {
             [0, 2]
         );
         assert!(!topology(&states).any(|info| info.id == DomainId::new(0)));
+    }
+
+    #[test]
+    fn guest_floor_cannot_lower_an_unchanged_host_target_between_samples() {
+        let opps = [408, 816, 1008].map(|frequency_hz| OperatingPoint {
+            frequency_hz,
+            voltage_uv: None,
+        });
+        let between = next_ondemand_frequency(&[], 1008, &opps, true);
+        assert_eq!(
+            super::with_guest_floor(between, Some(408), 1008, &opps),
+            None
+        );
+        assert_eq!(
+            super::with_guest_floor(between, Some(816), 408, &opps),
+            Some(816)
+        );
+        assert_eq!(
+            super::with_guest_floor(between, Some(408), 1008, &opps[..2]),
+            Some(816)
+        );
+        let idle = next_ondemand_frequency(&[0], 1008, &opps, false);
+        assert_eq!(
+            super::with_guest_floor(idle, Some(408), 1008, &opps),
+            Some(816)
+        );
+    }
+
+    #[test]
+    fn rejected_policy_sample_clears_baseline_before_next_full_window() {
+        let sample = |epoch, completed, busy_ns| {
+            Some(ax_driver::NpuActivity {
+                cpu: 4,
+                epoch,
+                completed,
+                busy_ns,
+            })
+        };
+        let mut prev = sample(7, 0, 0);
+        let period = 100_000_000;
+        assert_eq!(super::demand_cpu(&mut prev, None, period), None);
+        assert!(prev.is_none());
+        assert_eq!(
+            super::demand_cpu(&mut prev, sample(8, 32, 50_000_000), period),
+            None
+        );
+        assert_eq!(prev.unwrap().epoch, 8);
+        assert_eq!(
+            super::demand_cpu(&mut prev, sample(8, 64, 100_000_000), period),
+            Some(4)
+        );
     }
 
     #[test]

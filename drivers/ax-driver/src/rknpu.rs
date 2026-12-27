@@ -578,6 +578,8 @@ impl Drop for WaiterGuard<'_> {
 }
 
 struct CoreLease<'a> {
+    #[cfg(test)]
+    after_publish: Option<fn()>,
     runtime: &'a RknpuRuntime,
     #[cfg(any(target_arch = "aarch64", test))]
     execution: Option<power::Execution>,
@@ -619,6 +621,10 @@ impl Drop for CoreLease<'_> {
             self.runtime.bump_sched_seq(buckets);
             sched.waker.clone()
         };
+        #[cfg(test)]
+        if let Some(hook) = self.after_publish {
+            hook();
+        }
         self.runtime
             .telemetry
             .record_release(self.acquired_mask, elapsed_ns);
@@ -939,6 +945,8 @@ impl RknpuRuntime {
         self.telemetry
             .record_acquire(acquired_mask, total_busy_mask);
         Ok(CoreLease {
+            #[cfg(test)]
+            after_publish: None,
             runtime: self,
             #[cfg(any(target_arch = "aarch64", test))]
             execution,
@@ -1567,9 +1575,23 @@ fn completion_cpu(
 pub(crate) fn policy_activity() -> Option<crate::NpuActivity> {
     let runtime = get_runtime().ok()?;
     let cpu = completion_cpu(runtime.rknpu_type, 0, axklib::cpu::resolve_logical_index)?;
+    sample_policy_activity(&runtime, cpu, RknpuRuntime::telemetry_snapshot)
+}
+
+#[cfg(any(test, all(feature = "rk3576-cpufreq", target_arch = "aarch64")))]
+fn sample_policy_activity(
+    runtime: &RknpuRuntime,
+    cpu: usize,
+    snapshot: impl FnOnce(&RknpuRuntime) -> TelemetrySnapshot,
+) -> Option<crate::NpuActivity> {
     let epoch = runtime.admission_epoch().ok()?;
-    let counters = runtime.telemetry_snapshot();
-    (!counters.quarantined).then_some(crate::NpuActivity {
+    let counters = snapshot(runtime);
+    // The runtime stays pinned, but a failed OPP transition may suspend
+    // and resume it between reads. Never label new work with the old epoch.
+    if runtime.admission_epoch().ok()? != epoch || counters.quarantined {
+        return None;
+    }
+    Some(crate::NpuActivity {
         cpu,
         epoch,
         completed: counters.submit_ok,
@@ -4221,6 +4243,73 @@ mod tests {
             assert!(sched.waiters.is_empty());
             assert_eq!(sched.busy_mask, 0);
         }
+    }
+
+    #[test]
+    fn release_preempted_after_publish_preserves_probe_progress_and_totals() {
+        static STEP: Barrier = Barrier::new(2);
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        fn clock() -> u64 {
+            NOW.load(Ordering::Relaxed)
+        }
+        struct Head;
+        impl CoreCompletionWaiter for Head {
+            fn wait_for_cores(&mut self, _: u32, _: SubmitDeadline, _: u64, _: u64) {
+                unreachable!()
+            }
+        }
+        impl SubmitWaiter for Head {
+            fn try_short_handoff(&mut self, _: u64, _: u64, ready: &dyn Fn() -> bool) -> bool {
+                assert!(!ready());
+                STEP.wait(); // release the holder
+                STEP.wait(); // sequence visible, release accounting paused
+                assert!(ready());
+                true
+            }
+            fn wait_scheduler(&mut self, _: usize, _: u64, _: u64, _: &dyn Fn() -> bool) {
+                panic!("published release must be visible to the FIFO head")
+            }
+        }
+        let (rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let env = MockBlockingEnv::new([true, true, false]);
+        env.install_waker(&rt);
+        let wakes = || env.sched_wake_counts[0].load(Ordering::Relaxed);
+        let initial = wakes();
+        NOW.store(0, Ordering::Relaxed);
+        let first_rt = rt.clone();
+        let holder = thread::spawn(move || {
+            let mut first = first_rt
+                .acquire_cores(1, true, 0, clock, &mut || {})
+                .unwrap();
+            first.after_publish = Some(|| {
+                STEP.wait();
+                STEP.wait();
+            });
+            STEP.wait(); // acquired
+            STEP.wait(); // head observing the sequence
+            NOW.store(100, Ordering::Relaxed);
+            drop(first);
+        });
+        STEP.wait();
+        let second = rt
+            .acquire_measured_with_waiter(1, false, 10, clock, &mut Head, &mut Admission::default())
+            .unwrap();
+        NOW.store(300, Ordering::Relaxed);
+        drop(second);
+        let partial = rt.telemetry_snapshot();
+        let early_wakes = wakes();
+        STEP.wait();
+        holder.join().unwrap();
+        assert_eq!(partial.per_core_busy_ns[0], 200);
+        assert_eq!(early_wakes, initial + 1);
+        assert_eq!(wakes(), initial + 2);
+        let end = rt.telemetry_snapshot();
+        assert_eq!(end.per_core_busy_ns, [300, 0, 0]);
+        assert_eq!(end.per_core_jobs, [2, 0, 0]);
+        assert_eq!(end.wait_contentions, 1);
+        let sched = rt.scheduler.lock();
+        assert!(sched.waiters.is_empty());
+        assert_eq!(sched.busy_mask, 0);
     }
 
     #[test]
