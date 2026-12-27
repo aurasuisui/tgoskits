@@ -26,6 +26,7 @@ use ax_std::os::arceos::task::{
         WaitQueue,
         irq::{IrqRegisterResult, IrqWaitCell, IrqWaitRegistration, IrqWaitToken},
     },
+    thread::current::{CurrentParkDisposition, CurrentParkStart, begin_current_park},
     time::MonotonicDeadline,
 };
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
@@ -395,12 +396,11 @@ fn register_rknpu_irqs() -> [Option<IrqRegistration>; RKNPU_MAX_CORES] {
     registrations
 }
 
-/// One allocation-backed park queue per DRM open. The operation mutex
-/// serializes submitters; registrations and their thread handles stay local.
+/// The operation mutex serializes submitters. Only the probe history
+/// survives a submit; IRQ registrations stay bound to the current thread.
 #[derive(Default)]
 struct SubmitWaitState {
     prefer_short_wait: bool,
-    park: WaitQueue,
     completion_skip: AtomicU32,
     handoff_skip: AtomicU32,
 }
@@ -433,6 +433,48 @@ fn short_probe(
     }
     skip.store(15, Ordering::Relaxed);
     false
+}
+
+// An IRQ cell already wakes the submitting thread directly. A pending
+// notification either prevents preparation or cancels schedule-out. Recheck
+// the software latch after preparation to avoid arming an unnecessary timer.
+fn park_for_irq(
+    deadline: MonotonicDeadline,
+    ready: &dyn Fn() -> bool,
+) -> Result<Option<CurrentParkDisposition>, scheduler::thread::TaskError> {
+    let CurrentParkStart::Prepared(mut park) = begin_current_park()? else {
+        return Ok(None);
+    };
+    if ready() {
+        park.cancel()?;
+        return Ok(None);
+    }
+    if let Err(error) = park.arm_deadline(deadline) {
+        park.cancel()?;
+        return Err(error);
+    }
+    Ok(Some(park.commit()?.disposition()))
+}
+
+// Recheck a monotonic publication before starting another wait attempt.
+// In particular, a successful FIFO wake needs no second blocking permit,
+// active-attempt RMW pair or queue generation read. Only a real switch counts.
+fn wait_for_publication(
+    deadline: MonotonicDeadline,
+    ready: &dyn Fn() -> bool,
+    mut now: impl FnMut() -> u64,
+    mut attempt: impl FnMut(
+        MonotonicDeadline,
+        &dyn Fn() -> bool,
+    ) -> Result<Option<CurrentParkDisposition>, scheduler::thread::TaskError>,
+) -> Result<u64, scheduler::thread::TaskError> {
+    let mut parks = 0;
+    while !ready() && now() < deadline.as_nanos() {
+        if attempt(deadline, ready)? == Some(CurrentParkDisposition::BlockedAndResumed) {
+            parks += 1;
+        }
+    }
+    Ok(parks)
 }
 
 struct Card1SubmitWaiter<'a> {
@@ -577,22 +619,30 @@ impl CoreCompletionWaiter for Card1SubmitWaiter<'_> {
             }
         }
 
-        if !immediate && !occupied {
+        let result = if !immediate && !occupied {
             let wake_deadline =
                 MonotonicDeadline::from_duration(Duration::from_nanos(deadline.expires_at_ns()));
-            let _timed_out = self.state.park.wait_until_deadline(wake_deadline, || {
-                tokens[..active_count]
-                    .iter()
-                    .any(|token| token.as_ref().is_some_and(|tok| !tok.is_attached()))
-                    || active_cores[..active_count]
+            wait_for_publication(
+                wake_deadline,
+                &|| {
+                    tokens[..active_count]
                         .iter()
-                        .any(|&c| NPU_IRQ_STATUS[c].load(Ordering::Acquire) != 0)
-            });
-        }
+                        .any(|token| token.as_ref().is_some_and(|tok| !tok.is_attached()))
+                        || active_cores[..active_count]
+                            .iter()
+                            .any(|&c| NPU_IRQ_STATUS[c].load(Ordering::Acquire) != 0)
+                },
+                ax_runtime::hal::time::monotonic_time_nanos,
+                park_for_irq,
+            )
+        } else {
+            Ok(0)
+        };
 
         for token in tokens.into_iter().flatten() {
             let _ = scheduler::sync::irq::quiesce_irq_wait(token);
         }
+        result.expect("IRQ wait must satisfy scheduler invariants");
 
         if occupied {
             crate::task::yield_now();
@@ -639,7 +689,13 @@ impl SubmitWaiter for Card1SubmitWaiter<'_> {
             return;
         };
         let wake_deadline = MonotonicDeadline::from_duration(Duration::from_nanos(deadline_ns));
-        let _timed_out = wq.wait_until_deadline(wake_deadline, ready);
+        wait_for_publication(
+            wake_deadline,
+            ready,
+            ax_runtime::hal::time::monotonic_time_nanos,
+            |deadline, predicate| wq.wait_once_until_deadline(deadline, predicate),
+        )
+        .expect("FIFO wait must satisfy scheduler invariants");
     }
 
     fn wait_scheduler_fallback(&mut self, spin_iters: u64, elapsed_ns: u64) {
@@ -3147,6 +3203,43 @@ mod tests {
                 assert_eq!(count.load(Ordering::Relaxed), 1);
             });
         }
+    }
+
+    #[test]
+    fn publication_wait_keeps_deadline_and_counts_only_real_parks() {
+        use core::cell::Cell;
+        let deadline = MonotonicDeadline::from_duration(Duration::from_nanos(10));
+        for complete in [false, true] {
+            let ready = Cell::new(false);
+            let attempts = Cell::new(0);
+            let parks = wait_for_publication(
+                deadline,
+                &|| ready.get(),
+                || 6 + attempts.get(),
+                |limit, predicate| {
+                    assert_eq!(limit, deadline);
+                    assert!(!predicate());
+                    let i = attempts.get();
+                    attempts.set(i + 1);
+                    Ok(match i {
+                        0 => None, // sticky notification
+                        1 => Some(CurrentParkDisposition::NotifiedBeforeBlock),
+                        2 => Some(CurrentParkDisposition::BlockedAndResumed), // unrelated wake
+                        3 => {
+                            ready.set(complete);
+                            Some(CurrentParkDisposition::BlockedAndResumed)
+                        }
+                        _ => panic!("deadline extended"),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!((parks, attempts.get()), (2, 4));
+        }
+        assert_eq!(
+            wait_for_publication(deadline, &|| true, || panic!(), |_, _| panic!()).unwrap(),
+            0
+        );
     }
 
     #[test]

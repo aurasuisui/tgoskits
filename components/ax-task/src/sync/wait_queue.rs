@@ -15,7 +15,8 @@ use crate::{
         TaskError, ThreadId, ThreadWakeHandle, WaitWakeClaim, WaitWakeClaimState, WaitWakeDelivery,
         WakeIntent,
         current::{
-            CurrentParkStart, acquire_blocking_permit, park::begin_current_park_with_permit,
+            CurrentParkDisposition, CurrentParkStart, acquire_blocking_permit,
+            park::begin_current_park_with_permit,
         },
     },
     time::MonotonicDeadline,
@@ -345,8 +346,27 @@ impl WaitQueue {
         while self.notify_one_preempt_disabled(WakeIntent::Normal) {}
     }
 
+    /// Makes one conditional park attempt with an absolute timeout. Use
+    /// this when an outer loop owns the predicate and deadline checks.
+    /// Returns the scheduler disposition, or None if no park was committed.
+    /// This does not indicate which event won. Recheck both conditions on
+    /// every return, including unrelated notifications and publication races.
+    ///
+    /// # Errors
+    ///
+    /// Propagates blocking-context, timer and scheduler errors.
+    pub fn wait_once_until_deadline(
+        &self,
+        deadline: MonotonicDeadline,
+        condition: &dyn Fn() -> bool,
+    ) -> Result<Option<CurrentParkDisposition>, TaskError> {
+        self.wait_once_inner(Some(deadline), Some(condition))
+            .map(|(_, resume)| resume)
+    }
+
     fn wait_once(&self, deadline: Option<MonotonicDeadline>) -> Result<WaitOutcome, TaskError> {
         self.wait_once_inner(deadline, None)
+            .map(|(outcome, _)| outcome)
     }
 
     fn wait_once_if(
@@ -354,7 +374,7 @@ impl WaitQueue {
         deadline: Option<MonotonicDeadline>,
         condition: &dyn Fn() -> bool,
     ) -> Result<bool, TaskError> {
-        match self.wait_once_inner(deadline, Some(condition))? {
+        match self.wait_once_inner(deadline, Some(condition))?.0 {
             WaitOutcome::Condition => Ok(true),
             WaitOutcome::Notified | WaitOutcome::OtherWake => Ok(false),
         }
@@ -364,7 +384,7 @@ impl WaitQueue {
         &self,
         deadline: Option<MonotonicDeadline>,
         condition: Option<&dyn Fn() -> bool>,
-    ) -> Result<WaitOutcome, TaskError> {
+    ) -> Result<(WaitOutcome, Option<CurrentParkDisposition>), TaskError> {
         // Validate sleepability before taking the queue's non-sleeping
         // publication lock. This permit cannot escape the park attempt.
         let permit = acquire_blocking_permit()?;
@@ -372,7 +392,7 @@ impl WaitQueue {
         let observed_generation = if let Some(condition) = condition {
             let generation = self.notification_generation.load(Ordering::Acquire);
             if condition() {
-                return Ok(WaitOutcome::Condition);
+                return Ok((WaitOutcome::Condition, None));
             }
             Some(generation)
         } else {
@@ -383,10 +403,10 @@ impl WaitQueue {
             if observed_generation.is_some_and(|generation| {
                 self.notification_generation.load(Ordering::Acquire) != generation
             }) {
-                return Ok(WaitOutcome::OtherWake);
+                return Ok((WaitOutcome::OtherWake, None));
             }
             let mut park = match begin_current_park_with_permit(&permit)? {
-                CurrentParkStart::Notified => return Ok(WaitOutcome::OtherWake),
+                CurrentParkStart::Notified => return Ok((WaitOutcome::OtherWake, None)),
                 CurrentParkStart::Prepared(park) => park,
             };
             let thread = park.thread_id();
@@ -402,14 +422,14 @@ impl WaitQueue {
         };
         let thread = park.thread_id();
 
-        if let Err(error) = park.commit() {
+        let resume = park.commit().inspect_err(|_| {
             remove_waiter(&mut self.waiters.lock(), thread);
-            return Err(error);
-        }
-        Ok(match remove_waiter(&mut self.waiters.lock(), thread) {
+        })?;
+        let outcome = match remove_waiter(&mut self.waiters.lock(), thread) {
             WaiterRemoval::OtherWake => WaitOutcome::OtherWake,
             WaiterRemoval::Missing | WaiterRemoval::Delivered => WaitOutcome::Notified,
-        })
+        };
+        Ok((outcome, Some(resume.disposition())))
     }
 
     fn may_have_active_wait_attempts(&self) -> bool {
