@@ -29,5 +29,14 @@ pub mod thermal;
 #[cfg(all(target_arch = "aarch64", any(feature = "rtc", feature = "rknpu")))]
 pub(crate) mod polled_i2c;
 
+#[cfg(feature = "rknpu")]
+pub(crate) mod otp;
+
+#[cfg(feature = "rknpu")]
+pub(crate) mod read_margin;
+
+#[cfg(feature = "rknpu")]
+pub(crate) mod rk806_i2c;
+
 #[cfg(feature = "rockchip-soc")]
 pub use pinctrl::{RockchipFdtPinctrlParser, RockchipPinCtrl};

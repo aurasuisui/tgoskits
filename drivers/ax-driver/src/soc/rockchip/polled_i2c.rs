@@ -191,14 +191,9 @@ impl Rk3xI2c {
         packet[0] = chip << 1;
         packet[1] = reg;
         packet[2..2 + data.len()].copy_from_slice(data);
-        for (index, word) in packet[..(data.len() + 2).next_multiple_of(4)]
-            .chunks_exact(4)
-            .enumerate()
-        {
-            self.write(
-                TX + index * 4,
-                u32::from_le_bytes([word[0], word[1], word[2], word[3]]),
-            );
+        let padded = &packet[..(data.len() + 2).next_multiple_of(4)];
+        for (index, &word) in padded.as_chunks::<4>().0.iter().enumerate() {
+            self.write(TX + index * 4, u32::from_le_bytes(word));
         }
         let result = (|| {
             self.start(0)?;

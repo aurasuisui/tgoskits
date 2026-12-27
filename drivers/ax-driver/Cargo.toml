@@ -155,6 +155,8 @@ rk3588-cpufreq = [
 ]
 # Test-only additive thermal constraints; real TSADC faults and limits still win.
 rk3588-cpufreq-thermal-test = ["rk3588-cpufreq"]
+# Shared ARM SCMI SMC clock transport (RK3576 / RK3588).
+rockchip-scmi = ["rockchip-soc", "dep:arm-scmi-rs", "dep:rdif-clk"]
 rockchip-pm = ["rockchip-soc", "dep:rdif-power", "dep:rockchip-pm"]
 list-pci-devices = ["pci"]
 pci-list-devices = ["list-pci-devices"]
