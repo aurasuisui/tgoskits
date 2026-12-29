@@ -517,6 +517,8 @@ struct RknpuRuntime {
     state: AtomicU8,
     gem: RawSpinLock<GemPool>,
     scheduler: RawSpinLock<CoreSchedulerState>,
+    #[cfg(test)]
+    busy_at_core0_publish: AtomicU64,
     sched_seq: [AtomicU64; SCHED_WAIT_BUCKETS],
     core_slots: Vec<CoreSlot>,
     resets: Vec<Box<dyn ResetControl>>,
@@ -688,6 +690,8 @@ impl RknpuRuntime {
             state: AtomicU8::new(DEVICE_OPERATIONAL),
             gem: RawSpinLock::new(parts.gem),
             scheduler: RawSpinLock::new(CoreSchedulerState::new()),
+            #[cfg(test)]
+            busy_at_core0_publish: AtomicU64::new(u64::MAX),
             sched_seq: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -705,6 +709,15 @@ impl RknpuRuntime {
     fn bump_sched_seq(&self, bucket_mask: u32) {
         for (idx, seq) in self.sched_seq.iter().enumerate() {
             if bucket_mask & (1u32 << idx) != 0 {
+                // Capture at the publication itself, even if the releaser
+                // is preempted before it leaves the scheduler lock.
+                #[cfg(test)]
+                if idx == 0 {
+                    self.busy_at_core0_publish.store(
+                        self.telemetry_snapshot().per_core_busy_ns[0],
+                        Ordering::Relaxed,
+                    );
+                }
                 seq.fetch_add(1, Ordering::Release);
             }
         }
@@ -4370,13 +4383,16 @@ mod tests {
         let second = rt
             .acquire_measured_with_waiter(1, false, 10, clock, &mut Head, &mut metrics)
             .unwrap();
+        let first_busy = rt.busy_at_core0_publish.load(Ordering::Relaxed);
         NOW.store(320, Ordering::Relaxed);
         drop(second);
+        let both_busy = rt.busy_at_core0_publish.load(Ordering::Relaxed);
         let partial = rt.telemetry_snapshot();
         let early_wakes = wakes();
         STEP.wait();
         holder.join().unwrap();
         assert_eq!(metrics.handoff_ns, Some(20));
+        assert_eq!((first_busy, both_busy), (100, 300));
         assert_eq!(partial.per_core_busy_ns[0], 300);
         assert_eq!(early_wakes, initial + 1);
         assert_eq!(wakes(), initial + 2);
