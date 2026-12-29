@@ -15,6 +15,9 @@
 #[cfg(feature = "rk3588-cpufreq")]
 pub(crate) mod cpufreq;
 
+#[cfg(feature = "rk3576-cpufreq")]
+pub(crate) mod rk3576_cpufreq;
+
 #[cfg(feature = "rockchip-soc")]
 mod cru;
 
@@ -26,16 +29,19 @@ pub(crate) mod pinctrl;
 
 pub mod thermal;
 
-#[cfg(all(target_arch = "aarch64", any(feature = "rtc", feature = "rknpu")))]
+#[cfg(all(
+    target_arch = "aarch64",
+    any(feature = "rtc", feature = "rknpu", feature = "rk3576-cpufreq")
+))]
 pub(crate) mod polled_i2c;
 
-#[cfg(feature = "rknpu")]
+#[cfg(any(feature = "rknpu", feature = "rk3576-cpufreq"))]
 pub(crate) mod otp;
 
-#[cfg(feature = "rknpu")]
+#[cfg(any(feature = "rknpu", feature = "rk3576-cpufreq"))]
 pub(crate) mod read_margin;
 
-#[cfg(feature = "rknpu")]
+#[cfg(any(feature = "rknpu", feature = "rk3576-cpufreq"))]
 pub(crate) mod rk806_i2c;
 
 #[cfg(feature = "rockchip-soc")]

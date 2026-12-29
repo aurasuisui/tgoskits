@@ -30,10 +30,39 @@ pub enum Governor {
     Performance,
 }
 
+/// Effective per-domain policy reported by the host cpufreq worker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DomainPolicy {
+    Ondemand,
+    Performance,
+    Userspace(u64),
+}
+
+impl DomainPolicy {
+    /// Linux cpufreq `scaling_governor` string for this policy.
+    pub const fn governor_name(self) -> &'static str {
+        match self {
+            Self::Ondemand => "ondemand",
+            Self::Performance => "performance",
+            Self::Userspace(_) => "userspace",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Policy {
     Governor(Governor),
     Fixed(u64),
+}
+
+impl Policy {
+    const fn to_domain_policy(self) -> DomainPolicy {
+        match self {
+            Self::Governor(Governor::Ondemand) => DomainPolicy::Ondemand,
+            Self::Governor(Governor::Performance) => DomainPolicy::Performance,
+            Self::Fixed(hz) => DomainPolicy::Userspace(hz),
+        }
+    }
 }
 
 /// One coherent view of a domain, acquired by a single worker request.
@@ -80,8 +109,11 @@ enum Request {
     AllOpps(DomainId, Arc<Completion<Vec<OperatingPoint>>>),
     CurrentOpp(DomainId, Arc<Completion<OperatingPoint>>),
     Limits(DomainId, Arc<Completion<FrequencyLimits>>),
+    Policy(DomainId, Arc<Completion<DomainPolicy>>),
     SetGovernor(Governor, Arc<Completion<()>>),
+    SetDomainGovernor(DomainId, Governor, Arc<Completion<()>>),
     SetFixed(DomainId, u64, Arc<Completion<()>>),
+    SetUserspace(DomainId, u64, Arc<Completion<()>>),
 }
 
 struct DomainState {
@@ -326,12 +358,30 @@ pub fn set_governor(governor: Governor) -> Result<(), FrequencyError> {
     submit(|completion| Request::SetGovernor(governor, completion))
 }
 
+/// Returns the active governor or fixed-frequency policy for one domain.
+pub fn policy(domain: DomainId) -> Result<DomainPolicy, FrequencyError> {
+    submit(|completion| Request::Policy(domain, completion))
+}
+
+/// Selects a governor for a single domain without altering other domains.
+pub fn set_domain_governor(domain: DomainId, governor: Governor) -> Result<(), FrequencyError> {
+    submit(|completion| Request::SetDomainGovernor(domain, governor, completion))
+}
+
 /// Requests an exact currently available OPP for one domain. The call may
 /// sleep while the worker applies and confirms the driver transition. Later
 /// thermal or dependent-domain limits can force another OPP; use
 /// [`current_opp`] or [`snapshot`] to observe the delivered frequency.
 pub fn set_fixed_frequency(domain: DomainId, frequency_hz: u64) -> Result<(), FrequencyError> {
     submit(|completion| Request::SetFixed(domain, frequency_hz, completion))
+}
+
+/// Atomically updates the fixed frequency for a domain ONLY while that domain is
+/// currently in userspace (`Policy::Fixed`) mode, preventing TOCTOU races against
+/// concurrent governor switches. Returns [`FrequencyError::OppUnavailable`] if
+/// the domain is not in userspace mode or the requested OPP is unavailable.
+pub fn set_userspace_frequency(domain: DomainId, frequency_hz: u64) -> Result<(), FrequencyError> {
+    submit(|completion| Request::SetUserspace(domain, frequency_hz, completion))
 }
 
 /// Returns the number of host frequency domains known to the policy worker.
@@ -481,6 +531,44 @@ fn domain_snapshot(
     })
 }
 
+fn set_fixed_request(
+    device: &Device,
+    states: &mut [DomainState],
+    refresh: Result<(), FrequencyError>,
+    domain: DomainId,
+    hz: u64,
+    userspace: bool,
+) -> Result<(), FrequencyError> {
+    let degraded = match refresh {
+        Ok(()) => false,
+        Err(FrequencyError::HardwareFailure) => true,
+        Err(error) => return Err(error),
+    };
+    let state = states
+        .iter_mut()
+        .find(|state| state.info.id == domain)
+        .ok_or(FrequencyError::InvalidDomain)?;
+    if userspace && !matches!(state.policy, Policy::Fixed(_)) {
+        return Err(FrequencyError::OppUnavailable);
+    }
+    with_device(device, |driver| {
+        if degraded {
+            // Refresh covers all domains. A peer fault need not block a safe
+            // downshift. The last confirmed OPP can be stale after a failed
+            // write, so the driver must still reject an unverified target.
+            let current = driver.current_opp(domain)?;
+            let limits = driver.limits(domain)?;
+            if hz > current.frequency_hz || !(limits.min_hz..=limits.max_hz).contains(&hz) {
+                return Err(FrequencyError::HardwareFailure);
+            }
+        }
+        driver.set_frequency(domain, hz)
+    })?;
+    state.policy = Policy::Fixed(hz);
+    state.last_fixed_adjustment = None;
+    Ok(())
+}
+
 fn handle_request(
     request: Request,
     device: &Device,
@@ -506,6 +594,29 @@ fn handle_request(
         Request::Limits(domain, done) => {
             done.finish(with_device(device, |driver| driver.limits(domain)));
         }
+        Request::Policy(domain, done) => {
+            let result = states
+                .iter()
+                .find(|state| state.info.id == domain)
+                .map(|state| state.policy.to_domain_policy())
+                .ok_or(FrequencyError::InvalidDomain);
+            done.finish(result);
+        }
+        Request::SetDomainGovernor(domain, governor, done) => {
+            let result = refresh.and_then(|()| {
+                let Some(index) = states.iter().position(|state| state.info.id == domain) else {
+                    return Err(FrequencyError::InvalidDomain);
+                };
+                states[index].policy = Policy::Governor(governor);
+                states[index].last_fixed_adjustment = None;
+                if governor == Governor::Performance {
+                    apply_policies(device, states, &[], true, &[])
+                } else {
+                    Ok(())
+                }
+            });
+            done.finish(result);
+        }
         Request::SetGovernor(governor, done) => {
             let result = refresh.and_then(|()| {
                 for state in states.iter_mut() {
@@ -521,17 +632,12 @@ fn handle_request(
             done.finish(result);
         }
         Request::SetFixed(domain, hz, done) => {
-            let result = refresh.and_then(|()| {
-                let state = states
-                    .iter_mut()
-                    .find(|state| state.info.id == domain)
-                    .ok_or(FrequencyError::InvalidDomain)?;
-                with_device(device, |driver| driver.set_frequency(domain, hz))?;
-                state.policy = Policy::Fixed(hz);
-                state.last_fixed_adjustment = None;
-                Ok(())
-            });
-            done.finish(result);
+            done.finish(set_fixed_request(
+                device, states, refresh, domain, hz, false,
+            ));
+        }
+        Request::SetUserspace(domain, hz, done) => {
+            done.finish(set_fixed_request(device, states, refresh, domain, hz, true));
         }
     }
 }
@@ -831,6 +937,20 @@ fn busy_percent(delta_ns: u64, window_ns: u64) -> u64 {
     (delta_ns.saturating_mul(100) / window_ns.max(1)).min(100)
 }
 
+// A continuously replenished queue must yield to periodic thermal work.
+// The next pass starts immediately if there are requests left.
+const REQUESTS_PER_POLL: usize = 16;
+fn request_batch<T>(next: impl FnMut() -> Option<T>) -> impl Iterator<Item = T> {
+    core::iter::from_fn(next).take(REQUESTS_PER_POLL)
+}
+
+fn refresh_and_batch<T, E>(
+    refresh: impl FnOnce() -> E,
+    next: impl FnMut() -> Option<T>,
+) -> (E, impl Iterator<Item = T>) {
+    (refresh(), request_batch(next))
+}
+
 fn run_worker(device: Device, infos: Vec<DomainInfo>, initial: Governor) {
     let mut states: Vec<_> = infos
         .into_iter()
@@ -852,7 +972,10 @@ fn run_worker(device: Device, infos: Vec<DomainInfo>, initial: Governor) {
     let mut last_poll_ns = None;
     let mut last_refresh_error = None;
     loop {
-        let refresh = with_device(&device, |driver| driver.refresh_limits());
+        let (refresh, batch) = refresh_and_batch(
+            || with_device(&device, |driver| driver.refresh_limits()),
+            || REQUESTS.lock().pop_front(),
+        );
         match refresh {
             Ok(()) => last_refresh_error = None,
             Err(error) => {
@@ -862,9 +985,7 @@ fn run_worker(device: Device, infos: Vec<DomainInfo>, initial: Governor) {
                 last_refresh_error = Some(error);
             }
         }
-        loop {
-            let request = REQUESTS.lock().pop_front();
-            let Some(request) = request else { break };
+        for request in batch {
             handle_request(request, &device, &mut states, refresh);
         }
         let (samples, priming) = sample_load(&mut busy, &mut last_poll_ns);
@@ -921,6 +1042,66 @@ mod tests {
         guest_performance_table, next_ondemand_frequency, normalized_performance, observe_window,
         parse_governor,
     };
+
+    #[test]
+    fn thermal_refresh_gets_another_turn_when_requests_are_replenished() {
+        let mut pending = super::VecDeque::from([0]);
+        let mut served = 0;
+        for value in super::request_batch(|| {
+            let v = pending.pop_front()?;
+            if v < super::REQUESTS_PER_POLL {
+                pending.push_back(v + 1);
+            }
+            Some(v)
+        }) {
+            assert_eq!(value, served);
+            served += 1;
+        }
+        assert_eq!(served, super::REQUESTS_PER_POLL);
+        assert_eq!(pending.pop_front(), Some(served));
+    }
+
+    #[test]
+    fn refresh_precedes_each_of_four_replenished_batches() {
+        use core::cell::RefCell;
+        let queue = RefCell::new(super::VecDeque::from([1]));
+        let mut starts = super::Vec::new();
+        for _ in 0..4 {
+            let (_, batch) = super::refresh_and_batch(
+                || starts.push(queue.borrow()[0]),
+                || queue.borrow_mut().pop_front(),
+            );
+            for item in batch {
+                assert!(item <= 64);
+                queue.borrow_mut().push_back(item + 1);
+            }
+        }
+        assert_eq!(starts, [1, 17, 33, 49]);
+        assert_eq!(queue.borrow()[0], 65);
+    }
+
+    #[test]
+    fn domain_policy_names_match_linux_sysfs() {
+        use super::{DomainPolicy, Policy};
+        assert_eq!(
+            Policy::Governor(Governor::Ondemand).to_domain_policy(),
+            DomainPolicy::Ondemand
+        );
+        assert_eq!(DomainPolicy::Ondemand.governor_name(), "ondemand");
+        assert_eq!(
+            Policy::Governor(Governor::Performance).to_domain_policy(),
+            DomainPolicy::Performance
+        );
+        assert_eq!(DomainPolicy::Performance.governor_name(), "performance");
+        assert_eq!(
+            Policy::Fixed(1_800_000_000).to_domain_policy(),
+            DomainPolicy::Userspace(1_800_000_000)
+        );
+        assert_eq!(
+            DomainPolicy::Userspace(1_800_000_000).governor_name(),
+            "userspace"
+        );
+    }
 
     #[test]
     fn boot_governor_selection() {
@@ -1181,5 +1362,202 @@ mod tests {
         assert!(requests.serves(4, 8));
         assert_eq!(requests.hints.len(), 1);
         assert_eq!(requests.hints[0].run_generation, 8);
+    }
+}
+
+#[cfg(test)]
+mod fixed_request_tests {
+    use FrequencyError::*;
+    use rdif_cpufreq::{CpuFreq, DriverGeneric, Interface};
+
+    use super::*;
+
+    const BIG: DomainId = DomainId::new(1);
+    const HIGH: u64 = 1_608_000_000;
+    const LOW: u64 = 1_200_000_000;
+
+    struct TestDriver {
+        current: Result<u64, FrequencyError>,
+        bounds: Result<FrequencyLimits, FrequencyError>,
+        calls: Vec<u64>,
+        faulted: bool,
+    }
+
+    impl DriverGeneric for TestDriver {
+        fn name(&self) -> &str {
+            "test-cpufreq"
+        }
+    }
+
+    impl Interface for TestDriver {
+        fn domains(&self) -> Result<Vec<DomainInfo>, FrequencyError> {
+            unreachable!()
+        }
+        fn available_opps(&self, _: DomainId) -> Result<Vec<OperatingPoint>, FrequencyError> {
+            unreachable!()
+        }
+        fn all_opps(&self, _: DomainId) -> Result<Vec<OperatingPoint>, FrequencyError> {
+            unreachable!()
+        }
+        fn current_opp(&self, domain: DomainId) -> Result<OperatingPoint, FrequencyError> {
+            assert_eq!(domain, BIG);
+            Ok(OperatingPoint {
+                frequency_hz: self.current?,
+                voltage_uv: None,
+            })
+        }
+        fn limits(&self, domain: DomainId) -> Result<FrequencyLimits, FrequencyError> {
+            assert_eq!(domain, BIG);
+            self.bounds
+        }
+        fn set_frequency(&mut self, domain: DomainId, hz: u64) -> Result<(), FrequencyError> {
+            assert_eq!(domain, BIG);
+            self.calls.push(hz);
+            if self.faulted {
+                return Err(HardwareFailure);
+            }
+            self.current = Ok(hz);
+            Ok(())
+        }
+        fn refresh_limits(&mut self) -> Result<(), FrequencyError> {
+            Err(HardwareFailure)
+        }
+    }
+
+    fn fixture(userspace: bool) -> (rdrive::DeviceOwner, Device, [DomainState; 1]) {
+        let driver = TestDriver {
+            current: Ok(HIGH),
+            bounds: Ok(FrequencyLimits {
+                min_hz: LOW,
+                max_hz: 1_800_000_000,
+            }),
+            calls: Vec::new(),
+            faulted: false,
+        };
+        let owner = rdrive::DeviceOwner::new(rdrive::Descriptor::new(), CpuFreq::new(driver));
+        let device = owner.weak().unwrap();
+        let state = DomainState {
+            info: DomainInfo {
+                id: BIG,
+                cpu_ids: vec![4],
+            },
+            policy: if userspace {
+                Policy::Fixed(HIGH)
+            } else {
+                Policy::Governor(Governor::Ondemand)
+            },
+            last_error: None,
+            last_fixed_adjustment: Some(HIGH),
+        };
+        (owner, device, [state])
+    }
+
+    #[test]
+    fn explicit_requests_survive_three_failed_refreshes_without_boosting() {
+        for userspace in [false, true] {
+            let (_owner, device, mut states) = fixture(userspace);
+            for round in 0..3 {
+                let mut pending =
+                    [HIGH, 1_800_000_000, if round == 2 { LOW } else { HIGH }].into_iter();
+                let (refresh, batch) = refresh_and_batch(
+                    || with_device(&device, |d| d.refresh_limits()),
+                    || pending.next(),
+                );
+                assert_eq!(refresh, Err(HardwareFailure));
+                for hz in batch {
+                    let result =
+                        set_fixed_request(&device, &mut states, refresh, BIG, hz, userspace);
+                    if hz > HIGH {
+                        assert_eq!(result, Err(HardwareFailure));
+                    } else {
+                        assert_eq!(result, Ok(()));
+                    }
+                    assert_eq!(states[0].policy, Policy::Fixed(hz.min(HIGH)));
+                    assert_eq!(states[0].last_fixed_adjustment, None);
+                }
+            }
+            let guard = device.lock().unwrap();
+            let driver = guard.typed_ref::<TestDriver>().unwrap();
+            assert_eq!(driver.calls, [HIGH, HIGH, HIGH, HIGH, HIGH, LOW]);
+            assert_eq!(driver.current, Ok(LOW));
+        }
+    }
+
+    #[test]
+    fn explicit_requests_preserve_refresh_read_and_driver_errors() {
+        for userspace in [false, true] {
+            let (_owner, device, mut states) = fixture(userspace);
+            let original = states[0].policy;
+            let mut request =
+                |error, hz| set_fixed_request(&device, &mut states, Err(error), BIG, hz, userspace);
+            for error in [NotReady, InvalidDomain, NotSupported, OppUnavailable] {
+                assert_eq!(request(error, LOW), Err(error));
+            }
+            let edit = |f: fn(&mut TestDriver)| f(device.lock().unwrap().typed_mut().unwrap());
+            edit(|d| d.current = Err(NotReady));
+            assert_eq!(request(HardwareFailure, LOW), Err(NotReady));
+            edit(|d| {
+                d.current = Ok(HIGH);
+                d.bounds = Err(InvalidDomain);
+            });
+            assert_eq!(request(HardwareFailure, LOW), Err(InvalidDomain));
+            edit(|d| {
+                d.bounds = Ok(FrequencyLimits {
+                    min_hz: LOW,
+                    max_hz: LOW,
+                })
+            });
+            for hz in [HIGH, 816_000_000] {
+                assert_eq!(request(HardwareFailure, hz), Err(HardwareFailure));
+            }
+            edit(|d| {
+                assert!(d.calls.is_empty());
+                d.faulted = true;
+                d.current = Ok(1_800_000_000);
+            });
+            assert_eq!(request(HardwareFailure, LOW), Err(HardwareFailure));
+            assert_eq!(states[0].policy, original);
+            assert_eq!(states[0].last_fixed_adjustment, Some(HIGH));
+            edit(|d| {
+                assert_eq!(d.calls, [LOW]);
+                d.faulted = false;
+            });
+            set_fixed_request(
+                &device,
+                &mut states,
+                Err(HardwareFailure),
+                BIG,
+                LOW,
+                userspace,
+            )
+            .unwrap();
+            assert_eq!(states[0].policy, Policy::Fixed(LOW));
+            assert_eq!(states[0].last_fixed_adjustment, None);
+            edit(|d| {
+                assert_eq!(d.calls, [LOW, LOW]);
+                d.current = Err(NotReady);
+                d.bounds = Err(NotReady);
+            });
+            set_fixed_request(&device, &mut states, Ok(()), BIG, HIGH, userspace).unwrap();
+            edit(|d| assert_eq!(d.calls, [LOW, LOW, HIGH]));
+        }
+    }
+
+    #[test]
+    fn explicit_requests_check_domain_and_policy_before_locking() {
+        let (owner, device, mut states) = fixture(false);
+        drop(owner);
+        for refresh in [Ok(()), Err(HardwareFailure)] {
+            for userspace in [false, true] {
+                assert_eq!(
+                    set_fixed_request(&device, &mut [], refresh, BIG, LOW, userspace),
+                    Err(InvalidDomain)
+                );
+            }
+            assert_eq!(
+                set_fixed_request(&device, &mut states, refresh, BIG, LOW, true),
+                Err(OppUnavailable)
+            );
+        }
     }
 }
