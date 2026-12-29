@@ -193,6 +193,12 @@ pub trait CoreCompletionWaiter {
         false
     }
 
+    /// True while an ISR may still publish a status read before the
+    /// pre-launch hardware clear. Polling backends have no such producer.
+    fn irq_ack_in_flight(&self, _core_idx: usize) -> bool {
+        false
+    }
+
     /// Invoked immediately before programming and starting a chunk on
     /// `core_idx` (while the core is idle and exclusively leased).
     ///
@@ -616,6 +622,17 @@ pub fn submit_with_waiter<G>(
             clock,
             &mut |iters| waiter.wait_clear(iters),
         )?;
+        // A zero MMIO status may mean an old ISR has already acknowledged
+        // the interrupt but has not yet latched it. Drain that producer
+        // before resetting the latch for this lease.
+        let mut drain_iters = 0u64;
+        while waiter.irq_ack_in_flight(state.core_idx) {
+            if deadline.expired(clock()) {
+                return Err(RknpuError::Timeout);
+            }
+            drain_iters = drain_iters.saturating_add(1);
+            waiter.wait_clear(drain_iters);
+        }
         submit_next_chunk_on_core(
             cores[state.slot_pos].1,
             data,
@@ -1407,6 +1424,76 @@ mod tests {
             p2.interrupt_clear(),
             crate::registers::consts::INT_CLEAR_ALL
         );
+    }
+
+    #[test]
+    fn irq_waiter_fences_a_delayed_ack_before_reusing_the_core() {
+        struct DelayedAck {
+            busy: bool,
+            stale: u32,
+            launches: usize,
+        }
+        impl CoreCompletionWaiter for DelayedAck {
+            fn core_irq_enabled(&self, _: usize) -> bool {
+                true
+            }
+            fn irq_ack_in_flight(&self, _: usize) -> bool {
+                self.busy
+            }
+            fn wait_clear(&mut self, _: u64) {
+                // The previous ISR finishes publishing after its MMIO clear.
+                self.stale = 1;
+                self.busy = false;
+            }
+            fn before_core_launch(&mut self, _: usize) {
+                self.stale = 0;
+                self.launches += 1;
+            }
+            fn take_irq_status(&mut self, _: usize) -> u32 {
+                core::mem::take(&mut self.stale)
+            }
+            fn wait_for_cores(&mut self, _: u32, _: SubmitDeadline, _: u64, _: u64) {
+                if self.busy {
+                    self.wait_clear(0);
+                }
+            }
+        }
+        let data = RknpuData::new(crate::RknpuType::Rk3576);
+        let mut page = MockMmioPage::new();
+        let mut core = page.core();
+        let mut args = RknpuSubmit {
+            timeout: 1,
+            task_number: 1,
+            core_mask: 1,
+            ..Default::default()
+        };
+        let mut tasks = [RknpuTask {
+            regcfg_amount: 4,
+            regcmd_addr: 0x1000_0000,
+            int_mask: 3,
+            ..Default::default()
+        }];
+        let mut waiter = DelayedAck {
+            busy: true,
+            stale: 0,
+            launches: 0,
+        };
+        let mut now = 0;
+        let result = submit_with_waiter(
+            &data,
+            1,
+            &mut [(0, &mut core)],
+            &mut args,
+            &mut tasks,
+            &mut || {
+                now += 200_000;
+                now
+            },
+            (&mut waiter, || Ok(())),
+        );
+        // The new job never completes. A stale matching IRQ must not succeed.
+        assert_eq!(result, Err(RknpuError::Timeout));
+        assert_eq!(waiter.launches, 1);
     }
 
     #[test]

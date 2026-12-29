@@ -181,6 +181,9 @@ static NPU_IRQ_STATUS: [AtomicU32; RKNPU_MAX_CORES] = [
     AtomicU32::new(0),
     AtomicU32::new(0),
 ];
+/// Covers the window from before MMIO ACK through software publication.
+/// A new lease must drain any previous producer before resetting its latch.
+static NPU_IRQ_ACKS: [AtomicU32; RKNPU_MAX_CORES] = [const { AtomicU32::new(0) }; RKNPU_MAX_CORES];
 /// Whether hard-IRQ completion handling is active for each hardware core.
 static NPU_IRQ_ENABLED: [AtomicBool; RKNPU_MAX_CORES] = [
     AtomicBool::new(false),
@@ -297,7 +300,13 @@ fn handle_rknpu_irq_event(
 }
 
 fn rknpu_irq_handler(core_idx: usize) -> ax_runtime::hal::irq::IrqReturn {
-    handle_rknpu_irq_event(core_idx, rknpu::ack_irq_from_isr(core_idx))
+    let Some(active) = NPU_IRQ_ACKS.get(core_idx) else {
+        return ax_runtime::hal::irq::IrqReturn::Unhandled;
+    };
+    active.fetch_add(1, Ordering::AcqRel);
+    let result = handle_rknpu_irq_event(core_idx, rknpu::ack_irq_from_isr(core_idx));
+    active.fetch_sub(1, Ordering::Release);
+    result
 }
 
 fn register_rknpu_irqs() -> [Option<IrqRegistration>; RKNPU_MAX_CORES] {
@@ -363,12 +372,17 @@ impl CoreCompletionWaiter for Card1SubmitWaiter {
             .is_some_and(|enabled| enabled.load(Ordering::Acquire))
     }
 
+    fn irq_ack_in_flight(&self, core_idx: usize) -> bool {
+        // An RMW observes the latest modification in the counter's order.
+        NPU_IRQ_ACKS.get(core_idx).is_some_and(|active| active.fetch_add(0, Ordering::Acquire) != 0)
+    }
+
     fn before_core_launch(&mut self, core_idx: usize) {
         if !self.core_irq_enabled(core_idx) {
             return;
         }
-        // Drain any stale pending notification before zeroing the latched
-        // status so a late ISR in between cannot leave corrupted status bits.
+        // The pre-launch clear drained any old status producer. A stale
+        // notification carries no completion bits of its own.
         if NPU_IRQ_NOTIFY[core_idx].is_pending()
             && let Some(reg) = self.ensure_irq_reg(core_idx)
         {
