@@ -484,8 +484,7 @@ pub fn submit_with_gate<G>(
         args,
         tasks,
         clock,
-        &mut waiter,
-        gate,
+        (&mut waiter, gate),
     )
 }
 
@@ -494,7 +493,6 @@ pub fn submit_with_gate<G>(
 ///
 /// The admission guard returned by `gate` is held only across each individual
 /// MMIO launch (`submit_pc`), never while waiting, sleeping, or recovering.
-#[allow(clippy::too_many_arguments)]
 pub fn submit_with_waiter<G>(
     data: &RknpuData,
     core_mask: u32,
@@ -502,8 +500,10 @@ pub fn submit_with_waiter<G>(
     args: &mut RknpuSubmit,
     tasks: &mut [RknpuTask],
     clock: &mut impl FnMut() -> u64,
-    waiter: &mut impl CoreCompletionWaiter,
-    mut gate: impl FnMut() -> Result<G, RknpuError>,
+    (waiter, mut gate): (
+        &mut impl CoreCompletionWaiter,
+        impl FnMut() -> Result<G, RknpuError>,
+    ),
 ) -> Result<(), RknpuError> {
     if args.flags & RKNPU_JOB_NONBLOCK != 0 {
         debug!("Nonblock task");
@@ -1259,8 +1259,7 @@ mod tests {
                 now_ns += 1_000;
                 now_ns
             },
-            &mut waiter,
-            || Ok(()),
+            (&mut waiter, || Ok(())),
         );
         assert_eq!(result, Ok(()));
         assert_eq!(waiter.before_launch_calls[0], 2);
@@ -1341,8 +1340,7 @@ mod tests {
                 now_ns += 1_000;
                 now_ns
             },
-            &mut waiter,
-            || Ok(()),
+            (&mut waiter, || Ok(())),
         );
         assert_eq!(result, Ok(()));
         assert_eq!(
@@ -1400,8 +1398,7 @@ mod tests {
             &mut args,
             &mut tasks,
             &mut || 0,
-            &mut waiter,
-            || Ok(()),
+            (&mut waiter, || Ok(())),
         )
         .unwrap();
         assert_eq!(waiter.observed_masks, [7, 7, 5, 1]);
@@ -1449,11 +1446,10 @@ mod tests {
             &mut args,
             &mut tasks,
             &mut || now.get(),
-            &mut waiter,
-            || {
+            (&mut waiter, || {
                 launches += 1;
                 Ok(())
-            },
+            }),
         );
         assert_eq!(res, Err(RknpuError::Timeout));
         assert_eq!(launches, 1);
@@ -1499,8 +1495,7 @@ mod tests {
                         now_ns += 1_000;
                         now_ns
                     },
-                    &mut waiter,
-                    || Ok(()),
+                    (&mut waiter, || Ok(())),
                 ),
                 Err(RknpuError::TaskError),
                 "raw={bad_raw:#x}"
@@ -1544,8 +1539,7 @@ mod tests {
                 now_ns = now_ns.saturating_add(NANOS_PER_MILLISECOND);
                 current
             },
-            &mut waiter,
-            || Ok(()),
+            (&mut waiter, || Ok(())),
         );
         assert_eq!(result, Err(RknpuError::Timeout));
     }
@@ -1593,8 +1587,7 @@ mod tests {
                     now_ns = now_ns.saturating_add(NANOS_PER_MILLISECOND);
                     current
                 },
-                &mut waiter,
-                || Ok(()),
+                (&mut waiter, || Ok(())),
             );
             assert_eq!(
                 result,

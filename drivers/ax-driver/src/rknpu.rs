@@ -1259,8 +1259,7 @@ impl RknpuRuntime {
             args,
             tasks,
             &mut clock_fn,
-            waiter,
-            || self.start_guard(),
+            (waiter, || self.start_guard()),
         ) {
             Ok(()) => {
                 self.telemetry.record_completion(acquired_mask);
