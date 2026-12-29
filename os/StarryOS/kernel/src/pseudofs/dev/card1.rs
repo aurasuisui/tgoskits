@@ -381,6 +381,7 @@ fn rknpu_irq_handler(core_idx: usize) -> ax_runtime::hal::irq::IrqReturn {
         && let Some(stamp) = IRQ_PUBLISHED_NS.get(core_idx)
     {
         // The status Release below publishes this diagnostic timestamp.
+        // There is no per-IRQ generation linking the two atomics.
         stamp.store(
             ax_runtime::hal::time::monotonic_time_nanos(),
             Ordering::Relaxed,
@@ -605,6 +606,9 @@ impl CoreCompletionWaiter for Card1SubmitWaiter<'_> {
             .get(core_idx)
             .map_or(0, |slot| slot.swap(0, Ordering::AcqRel));
         if status != 0 {
+            // irq_delay_* is approximate for dense or spurious same-core IRQs:
+            // after we consume A, B can overwrite the stamp before publishing
+            // its status. Both samples may use B's time. Diagnostics only.
             let published = IRQ_PUBLISHED_NS[core_idx].load(Ordering::Relaxed);
             if published != 0
                 && let Some(elapsed) =
