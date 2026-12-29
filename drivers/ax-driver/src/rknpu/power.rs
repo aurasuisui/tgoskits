@@ -1545,6 +1545,17 @@ mod tests {
             "power suspension did not wake sleeping queue waiter promptly ({:?})",
             suspend_start.elapsed()
         );
+        let before_resume = rt
+            .sched_seq
+            .each_ref()
+            .map(|seq| seq.load(core::sync::atomic::Ordering::Acquire));
+        control.hw.stale = false;
+        let _restarted = start(&mut control, ACTIVE);
+        for (seq, old) in rt.sched_seq.iter().zip(before_resume) {
+            assert_ne!(seq.load(core::sync::atomic::Ordering::Acquire), old);
+        }
+        drop(_holder);
+        assert!(rt.acquire_cores(1, true, 0, clock, &mut || {}).is_ok());
     }
 
     #[test]

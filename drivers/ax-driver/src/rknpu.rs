@@ -3397,6 +3397,7 @@ mod tests {
         irq_events: [AtomicU64; RKNPU_MAX_CORES],
         sched_wait_calls: AtomicU64,
         irq_wait_calls: AtomicU64,
+        started: AtomicU32,
         fallback_calls: AtomicU64,
     }
 
@@ -3414,6 +3415,7 @@ mod tests {
                 irq_events: core::array::from_fn(|_| AtomicU64::new(0)),
                 sched_wait_calls: AtomicU64::new(0),
                 irq_wait_calls: AtomicU64::new(0),
+                started: AtomicU32::new(0),
                 fallback_calls: AtomicU64::new(0),
             })
         }
@@ -3444,16 +3446,54 @@ mod tests {
             cv.notify_all();
         }
 
-        pub(super) fn waiter(self: &StdArc<Self>) -> MockBlockingWaiter {
-            MockBlockingWaiter { env: self.clone() }
+        fn wait_started(&self, mask: u32) {
+            let limit = Instant::now() + Duration::from_secs(2);
+            while self.started.load(Ordering::Acquire) & mask != mask {
+                assert!(Instant::now() < limit);
+                thread::yield_now();
+            }
+        }
+
+        fn serve_irqs(self: &StdArc<Self>, jobs: usize) -> thread::JoinHandle<()> {
+            let env = self.clone();
+            thread::spawn(move || {
+                let limit = Instant::now() + Duration::from_secs(5);
+                let mut remaining = jobs;
+                while remaining != 0 {
+                    let mask = env.started.swap(0, Ordering::AcqRel);
+                    assert!(Instant::now() < limit);
+                    if mask == 0 {
+                        thread::yield_now();
+                        continue;
+                    }
+                    // Model device latency without racing volatile register accesses.
+                    thread::sleep(Duration::from_millis(2));
+                    for idx in 0..RKNPU_MAX_CORES {
+                        if mask & core_mask_for_index(idx) != 0 {
+                            env.deliver_irq(idx, 1);
+                            remaining -= 1;
+                        }
+                    }
+                }
+            })
+        }
+
+        pub(super) fn waiter<'a>(self: &StdArc<Self>) -> MockBlockingWaiter<'a> {
+            MockBlockingWaiter {
+                env: self.clone(),
+                polled_page: None,
+                early: None,
+            }
         }
     }
 
-    pub(super) struct MockBlockingWaiter {
+    pub(super) struct MockBlockingWaiter<'a> {
+        polled_page: Option<&'a MockMmioPage>,
+        early: Option<usize>,
         env: StdArc<MockBlockingEnv>,
     }
 
-    impl CoreCompletionWaiter for MockBlockingWaiter {
+    impl CoreCompletionWaiter for MockBlockingWaiter<'_> {
         fn core_irq_enabled(&self, core_idx: usize) -> bool {
             self.env
                 .irq_enabled
@@ -3468,6 +3508,10 @@ mod tests {
         }
 
         fn take_irq_status(&mut self, core_idx: usize) -> u32 {
+            // Inject after launch but before the first attempt to park.
+            if let Some(idx) = self.early.take() {
+                self.env.deliver_irq(idx, 1);
+            }
             self.env
                 .irq_cells
                 .get(core_idx)
@@ -3479,8 +3523,20 @@ mod tests {
             inflight_mask: u32,
             deadline: SubmitDeadline,
             _now_ns: u64,
-            _wait_iters: u64,
+            wait_iters: u64,
         ) {
+            if wait_iters == 1 {
+                self.env.started.fetch_or(inflight_mask, Ordering::Release);
+            }
+            if (0..RKNPU_MAX_CORES)
+                .any(|c| inflight_mask & core_mask_for_index(c) != 0 && !self.core_irq_enabled(c))
+            {
+                self.env.fallback_calls.fetch_add(1, Ordering::Relaxed);
+                self.polled_page
+                    .expect("polled core needs a mock page")
+                    .set_interrupt_status(2);
+                return;
+            }
             self.env.irq_wait_calls.fetch_add(1, Ordering::Relaxed);
             // Pick first inflight core's condvar or wait in small bounded slices
             // across multiple cores if more than one core is inflight.
@@ -3525,7 +3581,7 @@ mod tests {
         }
     }
 
-    impl SubmitWaiter for MockBlockingWaiter {
+    impl SubmitWaiter for MockBlockingWaiter<'_> {
         fn wait_scheduler(
             &mut self,
             bucket: usize,
@@ -3563,39 +3619,11 @@ mod tests {
 
     #[test]
     fn blocking_multistream_concurrency_eliminates_spin_waiting_and_isolates_core_buckets() {
-        let (rt, pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let (rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
         let env = MockBlockingEnv::new([true, true, false]);
         env.install_waker(&rt);
 
-        let page0_ptr = &*pages[0] as *const MockMmioPage as usize;
-        let page1_ptr = &*pages[1] as *const MockMmioPage as usize;
-        let stop = StdArc::new(AtomicBool::new(false));
-
-        // Background simulated hardware + ISR thread for both cores: detects
-        // launched jobs via `PC_INTERRUPT_MASK != 0`, delays 2 ms, clears mock
-        // mask and delivers the completion IRQ via `env.deliver_irq`.
-        let isr_stop = stop.clone();
-        let isr_env = env.clone();
-        let isr_thread = thread::spawn(move || {
-            let mut armed_at: [Option<Instant>; 2] = [None, None];
-            while !isr_stop.load(Ordering::Acquire) {
-                for (core_idx, ptr) in [(0usize, page0_ptr), (1usize, page1_ptr)] {
-                    let page = unsafe { &*(ptr as *const MockMmioPage) };
-                    if page.interrupt_mask() != 0 {
-                        let since = *armed_at[core_idx].get_or_insert_with(Instant::now);
-                        if since.elapsed() >= Duration::from_millis(2) {
-                            // Clear mock interrupt_mask so next job re-arms cleanly.
-                            page.0[0x20 / 4].store(0, Ordering::Release);
-                            armed_at[core_idx] = None;
-                            isr_env.deliver_irq(core_idx, 0x1);
-                        }
-                    } else {
-                        armed_at[core_idx] = None;
-                    }
-                }
-                thread::sleep(Duration::from_micros(200));
-            }
-        });
+        let isr_thread = env.serve_irqs(24);
 
         // Launch 4 concurrent streams (2 pinned to CORE0, 2 pinned to CORE1),
         // 6 frames each = 24 total submits.
@@ -3634,7 +3662,6 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        stop.store(true, Ordering::Release);
         isr_thread.join().unwrap();
 
         let snap = rt.telemetry_snapshot();
@@ -3754,7 +3781,7 @@ mod tests {
         // ahead, re-sleeps on bucket 1, and then W1 claims CORE0 (leaving CORE1
         // free). Without W1's claim waking bucket 1, W2 would strand until timeout.
         struct GatedWaiter {
-            inner: MockBlockingWaiter,
+            inner: MockBlockingWaiter<'static>,
             release_gate: StdArc<Barrier>,
             gated: bool,
         }
@@ -3858,9 +3885,6 @@ mod tests {
             assert!(Instant::now() < wait_limit);
             thread::yield_now();
         }
-        // Give W2 a brief moment to settle in wait_timeout on bucket 1.
-        thread::sleep(Duration::from_millis(10));
-
         // Now free CORE0 (resetting cursor to 0 so AUTO picks CORE0) and unblock W1.
         rt.scheduler.lock().auto_core_cursor = 0;
         let handoff_start = Instant::now();
@@ -3928,24 +3952,13 @@ mod tests {
 
     #[test]
     fn blocking_irq_submit_supports_multicore_staggered_irqs_and_timeout_quarantine() {
-        let (rt, pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let (rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
         let env = MockBlockingEnv::new([true, true, false]);
         env.install_waker(&rt);
 
-        let page0_ptr = &*pages[0] as *const MockMmioPage as usize;
-        let page1_ptr = &*pages[1] as *const MockMmioPage as usize;
-
-        // 1. Staggered multi-core completion: CORE0 finishes at +5 ms, CORE1 at +15 ms.
         let env_isr = env.clone();
         let isr = thread::spawn(move || {
-            let p0 = unsafe { &*(page0_ptr as *const MockMmioPage) };
-            let p1 = unsafe { &*(page1_ptr as *const MockMmioPage) };
-            let limit = Instant::now() + Duration::from_secs(2);
-            while p0.interrupt_mask() == 0 || p1.interrupt_mask() == 0 {
-                assert!(Instant::now() < limit);
-                thread::yield_now();
-            }
-            thread::sleep(Duration::from_millis(5));
+            env_isr.wait_started(3);
             env_isr.deliver_irq(0, 0x2);
             thread::sleep(Duration::from_millis(10));
             env_isr.deliver_irq(1, 0x1);
@@ -4032,12 +4045,16 @@ mod tests {
     fn blocking_core_lease_drop_records_busy_ns_before_waking_successor() {
         let (rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
         let observed_busy_in_waker = StdArc::new(AtomicU64::new(u64::MAX));
-        let waker_rt = rt.clone();
+        let waker_rt = Arc::downgrade(&rt);
         let observed_copy = observed_busy_in_waker.clone();
         rt.set_sched_waker(SchedWaker::Dynamic(Arc::new(move |mask| {
             if mask & (1 << 0) != 0 {
                 observed_copy.store(
-                    waker_rt.telemetry_snapshot().per_core_busy_ns[0],
+                    waker_rt
+                        .upgrade()
+                        .unwrap()
+                        .telemetry_snapshot()
+                        .per_core_busy_ns[0],
                     Ordering::Release,
                 );
             }
@@ -4064,37 +4081,11 @@ mod tests {
 
     #[test]
     fn blocking_mixed_auto_fixed_and_multicore_3core_rk3588_has_zero_fallbacks_and_no_stranding() {
-        let (rt, pages) = build_mock_runtime(RknpuType::Rk3588, Vec::new());
+        let (rt, _pages) = build_mock_runtime(RknpuType::Rk3588, Vec::new());
         let env = MockBlockingEnv::new([true, true, true]);
         env.install_waker(&rt);
 
-        let page_ptrs = [
-            &*pages[0] as *const MockMmioPage as usize,
-            &*pages[1] as *const MockMmioPage as usize,
-            &*pages[2] as *const MockMmioPage as usize,
-        ];
-        let stop = StdArc::new(AtomicBool::new(false));
-        let isr_stop = stop.clone();
-        let isr_env = env.clone();
-        let isr_thread = thread::spawn(move || {
-            let mut armed_at: [Option<Instant>; 3] = [None, None, None];
-            while !isr_stop.load(Ordering::Acquire) {
-                for (core_idx, &ptr) in page_ptrs.iter().enumerate() {
-                    let page = unsafe { &*(ptr as *const MockMmioPage) };
-                    if page.interrupt_mask() != 0 {
-                        let since = *armed_at[core_idx].get_or_insert_with(Instant::now);
-                        if since.elapsed() >= Duration::from_millis(2) {
-                            page.0[0x20 / 4].store(0, Ordering::Release);
-                            armed_at[core_idx] = None;
-                            isr_env.deliver_irq(core_idx, 0x1);
-                        }
-                    } else {
-                        armed_at[core_idx] = None;
-                    }
-                }
-                thread::sleep(Duration::from_micros(200));
-            }
-        });
+        let isr_thread = env.serve_irqs(28);
 
         let masks = [
             RKNPU_CORE0_MASK,
@@ -4138,7 +4129,6 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        stop.store(true, Ordering::Release);
         isr_thread.join().unwrap();
 
         let snap = rt.telemetry_snapshot();
@@ -4154,22 +4144,13 @@ mod tests {
     #[test]
     fn blocking_irq_submit_handles_reverse_staggered_multicore_and_partial_irq_fallback() {
         // 1. Reverse staggered completion: CORE1 finishes before CORE0.
-        let (rt, pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let (rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
         let env = MockBlockingEnv::new([true, true, false]);
         env.install_waker(&rt);
 
-        let page0_ptr = &*pages[0] as *const MockMmioPage as usize;
-        let page1_ptr = &*pages[1] as *const MockMmioPage as usize;
         let env_isr = env.clone();
         let isr = thread::spawn(move || {
-            let p0 = unsafe { &*(page0_ptr as *const MockMmioPage) };
-            let p1 = unsafe { &*(page1_ptr as *const MockMmioPage) };
-            let limit = Instant::now() + Duration::from_secs(2);
-            while p0.interrupt_mask() == 0 || p1.interrupt_mask() == 0 {
-                assert!(Instant::now() < limit);
-                thread::yield_now();
-            }
-            thread::sleep(Duration::from_millis(5));
+            env_isr.wait_started(3);
             env_isr.deliver_irq(1, 0x2);
             thread::sleep(Duration::from_millis(10));
             env_isr.deliver_irq(0, 0x1);
@@ -4201,27 +4182,11 @@ mod tests {
         let env_partial = MockBlockingEnv::new([true, false, false]);
         env_partial.install_waker(&rt_partial);
 
-        let p0_ptr = &*pages_partial[0] as *const MockMmioPage as usize;
-        let p1_ptr = &*pages_partial[1] as *const MockMmioPage as usize;
-        let env_partial_isr = env_partial.clone();
-        let partial_worker = thread::spawn(move || {
-            let p0 = unsafe { &*(p0_ptr as *const MockMmioPage) };
-            let p1 = unsafe { &*(p1_ptr as *const MockMmioPage) };
-            let limit = Instant::now() + Duration::from_secs(2);
-            while p0.interrupt_mask() == 0 || p1.interrupt_mask() == 0 {
-                assert!(Instant::now() < limit);
-                thread::yield_now();
-            }
-            thread::sleep(Duration::from_millis(5));
-            // Core 0 completes via IRQ delivery; Core 1 completes via raw MMIO status.
-            env_partial_isr.deliver_irq(0, 0x1);
-            thread::sleep(Duration::from_millis(5));
-            p1.set_interrupt_status(0x2);
-        });
-
         let (mut p_args, mut p_tasks) =
             multi_core_submit(RKNPU_CORE0_MASK | RKNPU_CORE1_MASK, 2000, 0);
         let mut p_waiter = env_partial.waiter();
+        p_waiter.early = Some(0);
+        p_waiter.polled_page = Some(&pages_partial[1]);
         let mut p_metrics = Admission::default();
         assert_eq!(
             rt_partial.submit_measured_with_waiter(
@@ -4234,7 +4199,8 @@ mod tests {
             ),
             Ok(())
         );
-        partial_worker.join().unwrap();
+        assert_eq!(env_partial.irq_wait_calls.load(Ordering::Relaxed), 0);
+        assert!(env_partial.fallback_calls.load(Ordering::Relaxed) > 0);
         let pst0 = p_tasks[0].int_status;
         let pst1 = p_tasks[1].int_status;
         assert_eq!((pst0, pst1), (0x3, 0x3));
