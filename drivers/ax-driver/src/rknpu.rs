@@ -841,8 +841,11 @@ impl RknpuRuntime {
         if (ahead_fixed_mask & normalized_req) != 0 {
             return None;
         }
+        // An older AUTO cannot use a core reserved by an earlier fixed
+        // request. Count only the free cores outside both fixed masks.
         if ahead_auto_count > 0
-            && (free_mask & !normalized_req).count_ones() < ahead_auto_count as u32
+            && (free_mask & !ahead_fixed_mask & !normalized_req).count_ones()
+                < ahead_auto_count as u32
         {
             return None;
         }
@@ -2405,6 +2408,32 @@ mod tests {
         assert_eq!(rt.telemetry_snapshot().timeout_recoveries, 2);
         assert_eq!(rt.telemetry_snapshot().shared_reset_skips, 1);
         assert_eq!(rt.device_state(), DeviceState::Quarantined);
+    }
+
+    #[test]
+    fn pinned_request_cannot_steal_the_only_core_available_to_an_older_auto() {
+        let (rt, _pages) = build_mock_runtime(RknpuType::Rk3588, Vec::new());
+        let mut sched = rt.scheduler.lock();
+        // CORE0 still runs. The head reserves CORE1 while waiting for CORE0.
+        sched.busy_mask = RKNPU_CORE0_MASK;
+        for (id, requested_mask) in [
+            (1, RKNPU_CORE0_MASK | RKNPU_CORE1_MASK),
+            (2, RKNPU_CORE_AUTO_MASK),
+        ] {
+            sched.waiters.push_back(WaiterEntry {
+                id,
+                requested_mask,
+                suspension_epoch: 0,
+            });
+        }
+        assert_eq!(
+            rt.try_claim_locked(&mut sched, RKNPU_CORE2_MASK, None, 0),
+            None
+        );
+        assert_eq!(
+            rt.try_claim_locked(&mut sched, RKNPU_CORE_AUTO_MASK, Some(2), 0),
+            Some(RKNPU_CORE2_MASK)
+        );
     }
 
     #[test]
