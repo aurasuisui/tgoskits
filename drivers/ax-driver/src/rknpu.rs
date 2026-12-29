@@ -519,6 +519,8 @@ struct RknpuRuntime {
     scheduler: RawSpinLock<CoreSchedulerState>,
     #[cfg(test)]
     busy_at_core0_publish: AtomicU64,
+    #[cfg(test)]
+    after_execution: Option<fn(&RknpuRuntime)>,
     sched_seq: [AtomicU64; SCHED_WAIT_BUCKETS],
     core_slots: Vec<CoreSlot>,
     resets: Vec<Box<dyn ResetControl>>,
@@ -617,6 +619,10 @@ impl Drop for CoreLease<'_> {
         // End metering before a successor can take over the same core.
         #[cfg(any(target_arch = "aarch64", test))]
         drop(self.execution.take());
+        #[cfg(test)]
+        if let Some(hook) = self.runtime.after_execution {
+            hook(self.runtime);
+        }
         // A probing head can claim immediately after the Release sequence
         // update, before the explicit wake. Publish busy time to both paths.
         self.runtime
@@ -692,6 +698,8 @@ impl RknpuRuntime {
             scheduler: RawSpinLock::new(CoreSchedulerState::new()),
             #[cfg(test)]
             busy_at_core0_publish: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            after_execution: None,
             sched_seq: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -1333,7 +1341,13 @@ impl RknpuRuntime {
             || self.start_guard(),
         ) {
             Ok(()) => {
+                drop(core_refs);
                 self.telemetry.record_completion(acquired_mask);
+                #[cfg(any(target_arch = "aarch64", test))]
+                if let Some(execution) = &mut lease.execution {
+                    // Commit with final occupancy under the existing drop lock.
+                    execution.completed = true;
+                }
                 Ok(())
             }
             Err(RknpuError::DeviceNotReady) => Err(Error::Quarantined),
@@ -1597,28 +1611,27 @@ fn completion_cpu(
 pub(crate) fn policy_activity() -> Option<crate::NpuActivity> {
     let runtime = get_runtime().ok()?;
     let cpu = completion_cpu(runtime.rknpu_type, 0, axklib::cpu::resolve_logical_index)?;
-    sample_policy_activity(&runtime, cpu, RknpuRuntime::telemetry_snapshot)
+    sample_policy_activity(
+        &runtime,
+        cpu,
+        #[cfg(test)]
+        || {},
+    )
 }
 
 #[cfg(any(test, all(feature = "rk3576-cpufreq", target_arch = "aarch64")))]
 fn sample_policy_activity(
     runtime: &RknpuRuntime,
     cpu: usize,
-    snapshot: impl FnOnce(&RknpuRuntime) -> TelemetrySnapshot,
+    #[cfg(test)] before_sample: impl FnOnce(),
 ) -> Option<crate::NpuActivity> {
     let epoch = runtime.admission_epoch().ok()?;
-    let counters = snapshot(runtime);
-    // The runtime stays pinned, but a failed OPP transition may suspend
-    // and resume it between reads. Never label new work with the old epoch.
-    if runtime.admission_epoch().ok()? != epoch || counters.quarantined {
-        return None;
-    }
-    Some(crate::NpuActivity {
-        cpu,
-        epoch,
-        completed: counters.submit_ok,
-        busy_ns: counters.per_core_busy_ns[0].saturating_add(counters.per_core_busy_ns[1]),
-    })
+    #[cfg(test)]
+    before_sample();
+    let sample = runtime.meter.as_ref()?.policy_sample(cpu)?;
+    // Quarantine publishes the runtime flag before taking the meter lock.
+    runtime.ensure_operational().ok()?;
+    (sample.epoch == epoch).then_some(sample)
 }
 
 /// Preferred online CPU for a fixed NPU SPI. Other SoCs retain platform routing.
@@ -2076,7 +2089,7 @@ mod tests {
             NonNull::new(self.0.as_ptr() as *mut u8).unwrap()
         }
 
-        fn set_interrupt_status(&self, val: u32) {
+        pub(super) fn set_interrupt_status(&self, val: u32) {
             // Offset 0x28 = PC_INTERRUPT_STATUS (word index 10).
             self.0[0x28 / 4].store(val, Ordering::Release);
         }
@@ -2174,7 +2187,7 @@ mod tests {
         );
     }
 
-    fn single_core_submit(
+    pub(super) fn single_core_submit(
         core_mask: u32,
         timeout_ms: u32,
         flags: u32,

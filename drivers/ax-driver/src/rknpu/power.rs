@@ -269,7 +269,12 @@ const WINDOW_NS: u64 = 100_000_000;
 
 #[derive(Default)]
 struct Activity {
+    // Physical occupancy survives a failed transition. The policy mask
+    // is the subset admitted in the current suspension epoch only.
     running: u32,
+    policy_running: u32,
+    policy_busy_ns: u64,
+    policy_completed: u64,
     last_ns: u64,
     busy_ns: [u64; 2],
     suspended: bool,
@@ -344,6 +349,8 @@ impl Activity {
     fn advance(&mut self, now: u64) {
         let elapsed = now.saturating_sub(self.last_ns);
         self.last_ns = now;
+        let core_ns = elapsed.saturating_mul(u64::from(self.policy_running.count_ones()));
+        self.policy_busy_ns = self.policy_busy_ns.saturating_add(core_ns);
         for (index, busy) in self.busy_ns.iter_mut().enumerate() {
             if self.running & (1 << index) != 0 {
                 *busy = busy.saturating_add(elapsed);
@@ -360,6 +367,7 @@ pub(super) struct Meter {
 }
 
 pub(super) struct Execution {
+    pub(super) completed: bool,
     meter: Arc<Meter>,
     mask: u32,
 }
@@ -368,6 +376,12 @@ impl Drop for Execution {
     fn drop(&mut self) {
         let mut activity = self.meter.activity.lock();
         activity.advance((self.meter.clock)());
+        // No successor can reuse these bits before this drop. A suspension
+        // clears policy_running even for leases that outlive recovery.
+        if self.completed && activity.policy_running & self.mask != 0 {
+            activity.policy_completed = activity.policy_completed.saturating_add(1);
+        }
+        activity.policy_running &= !self.mask;
         activity.running &= !self.mask;
     }
 }
@@ -407,9 +421,26 @@ impl Meter {
         }
         activity.advance((self.clock)());
         activity.running |= mask;
+        activity.policy_running |= mask;
         Ok(Execution {
+            completed: false,
             meter: Arc::clone(self),
             mask,
+        })
+    }
+
+    // Sample both counters and validity at one boundary. Unlike #47,
+    // occupancy includes the current window's share of unfinished work.
+    #[cfg(any(test, feature = "rk3576-cpufreq"))]
+    pub(super) fn policy_sample(&self, cpu: usize) -> Option<crate::NpuActivity> {
+        let mut activity = self.activity.lock();
+        let epoch = activity.admission_epoch().ok()?;
+        activity.advance((self.clock)());
+        Some(crate::NpuActivity {
+            cpu,
+            epoch,
+            completed: activity.policy_completed,
+            busy_ns: activity.policy_busy_ns,
         })
     }
 
@@ -552,6 +583,11 @@ impl<H: Hardware> Governor<H> {
                         // a request that was waiting when the rail failed.
                         activity.suspension_epoch = activity.suspension_epoch.wrapping_add(1);
                         activity.suspended = true;
+                        // Admission stays closed until recovery. Leave the
+                        // physical mask and rail governor accounting intact.
+                        activity.policy_running = 0;
+                        activity.policy_busy_ns = 0;
+                        activity.policy_completed = 0;
                         changed = true;
                     }
                     self.worker = Weak::new();
@@ -800,50 +836,241 @@ mod tests {
         handle.expect("a stopped worker must restart")
     }
 
-    #[test]
-    fn policy_activity_rejects_resume_between_epoch_and_counters() {
-        use super::super::{RknpuRuntime, sample_policy_activity};
-        let (mut rt, _pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
-        let mut control = governor();
-        Arc::get_mut(&mut rt).unwrap().meter = Some(control.meter.clone());
-        let _worker = start(&mut control, ACTIVE);
-        control.meter.activity.lock().suspension_epoch = 7;
-        let sample = || sample_policy_activity(&rt, 4, RknpuRuntime::telemetry_snapshot);
-        let initial = sample().unwrap();
-        assert_eq!(
-            (initial.epoch, initial.completed, initial.busy_ns),
-            (7, 0, 0)
-        );
-        for _ in 0..31 {
-            rt.telemetry.record_completion(1);
+    use super::super::{
+        RknpuRuntime, sample_policy_activity,
+        tests::{MockMmioPage, single_core_submit},
+    };
+    use crate::NpuActivity;
+
+    struct PolicyRig {
+        rt: Arc<RknpuRuntime>,
+        pages: Vec<alloc::boxed::Box<MockMmioPage>>,
+    }
+
+    impl PolicyRig {
+        fn new(
+            after_execution: Option<fn(&RknpuRuntime)>,
+        ) -> (Self, Governor<Sequence>, GovernorWorker) {
+            let (mut rt, pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+            let mut control = governor();
+            let runtime = Arc::get_mut(&mut rt).unwrap();
+            runtime.meter = Some(control.meter.clone());
+            runtime.after_execution = after_execution;
+            rt.attach_meter(&control.meter);
+            let worker = start(&mut control, ACTIVE);
+            control.meter.activity.lock().suspension_epoch = 7;
+            (Self { rt, pages }, control, worker)
         }
-        rt.telemetry.record_release(1, 49_900_000);
-        NOW.set(100_000_000);
-        let mixed = sample_policy_activity(&rt, 4, |runtime| {
+
+        fn read(&self) -> NpuActivity {
+            policy_read(&self.rt).unwrap()
+        }
+
+        fn resume(&self, control: &mut Governor<Sequence>) -> GovernorWorker {
+            NOW.set(98_000_000);
             control.hw.stale = true;
             assert_eq!(
                 control.request(IDLE.hz, |_| unreachable!()),
                 Err(Error::InvalidData)
             );
-            assert!(sample().is_none());
+            assert!(policy_read(&self.rt).is_none());
+            NOW.set(99_000_000);
             control.hw.stale = false;
-            let _worker = start(&mut control, ACTIVE);
-            let lease = runtime
-                .acquire_cores(1, true, 0, clock, &mut || {})
+            let worker = start(control, ACTIVE);
+            NOW.set(WINDOW_NS);
+            let base = self.read();
+            assert_eq!((base.epoch, base.completed, base.busy_ns), (8, 0, 0));
+            worker
+        }
+
+        fn submit(&self, core: usize, mut during: impl FnMut()) {
+            let (mut args, mut tasks) = single_core_submit(1 << core, 1000, 0);
+            self.rt
+                .submit_with_clock(&mut args, &mut tasks, false, clock, &mut || {
+                    during();
+                    self.pages[core].set_interrupt_status(1);
+                })
                 .unwrap();
-            NOW.set(100_100_000);
-            runtime.telemetry.record_completion(1);
-            drop(lease);
-            runtime.telemetry_snapshot()
+            self.pages[core].set_interrupt_status(0);
+        }
+
+        fn burst(&self, core: usize, jobs: usize, ns: u64) {
+            for _ in 0..jobs {
+                self.submit(core, || NOW.set(clock() + ns));
+            }
+        }
+    }
+
+    fn policy_read(rt: &RknpuRuntime) -> Option<NpuActivity> {
+        sample_policy_activity(rt, 4, || {})
+    }
+
+    fn check_window(old: NpuActivity, new: NpuActivity, jobs: u64, busy: u64) {
+        assert_eq!((old.cpu, new.cpu, old.epoch, new.epoch), (4, 4, 8, 8));
+        assert_eq!(
+            (new.completed - old.completed, new.busy_ns - old.busy_ns),
+            (jobs, busy)
+        );
+    }
+
+    fn crossing_window(crossing: bool) -> (PolicyRig, NpuActivity, NpuActivity) {
+        let (rig, mut ctl, mut worker) = PolicyRig::new(None);
+        let mut base = rig.read();
+        let mut resume = || {
+            worker = rig.resume(&mut ctl);
+            base = rig.read();
+        };
+        NOW.set(40_000_000);
+        if !crossing {
+            resume();
+        }
+        rig.submit(0, || {
+            if crossing {
+                resume();
+            }
+            NOW.set(101_000_000);
+        });
+        rig.burst(0, 31, 100_000);
+        assert_eq!(clock(), 104_100_000);
+        NOW.set(2 * WINDOW_NS);
+        let end = rig.read();
+        // #47 retains the full released lease even across the pause.
+        let stats = rig.rt.telemetry_snapshot();
+        assert_eq!(stats.submit_ok, 32);
+        assert_eq!(
+            stats.per_core_busy_ns[0],
+            if crossing { 64_100_000 } else { 4_100_000 }
+        );
+        (rig, base, end)
+    }
+
+    #[test]
+    fn policy_window_crossing_and_control() {
+        for crossing in [false, true] {
+            let (_, base, end) = crossing_window(crossing);
+            if crossing {
+                check_window(base, end, 31, 3_100_000);
+            } else {
+                check_window(base, end, 32, 4_100_000);
+            }
+        }
+    }
+
+    #[test]
+    fn policy_window_next_full_period_recovers() {
+        let (rig, _, base) = crossing_window(true);
+        rig.burst(0, 32, 1_562_500);
+        NOW.set(3 * WINDOW_NS);
+        let end = rig.read();
+        check_window(base, end, 32, 50_000_000);
+        assert_eq!((end.completed, end.busy_ns), (63, 53_100_000));
+    }
+
+    #[test]
+    fn policy_window_other_core_can_boost_while_old_core_runs() {
+        let (rig, mut ctl, mut worker) = PolicyRig::new(None);
+        NOW.set(40_000_000);
+        let mut base = rig.read();
+        rig.submit(0, || {
+            worker = rig.resume(&mut ctl);
+            base = rig.read();
+            rig.burst(1, 32, 1_562_500);
+            NOW.set(2 * WINDOW_NS);
+            assert_eq!(ctl.meter.activity.lock().running, 1);
+            check_window(base, rig.read(), 32, 50_000_000);
+        });
+        assert_eq!(ctl.meter.activity.lock().running, 0);
+        check_window(base, rig.read(), 32, 50_000_000);
+        assert_eq!(
+            rig.rt.telemetry_snapshot().per_core_busy_ns,
+            [160_000_000, 50_000_000, 0]
+        );
+    }
+
+    #[test]
+    fn policy_window_preempt_after_execution_before_telemetry() {
+        fn paused(rt: &RknpuRuntime) {
+            let snap = policy_read(rt).unwrap();
+            assert_eq!(rt.telemetry_snapshot().per_core_busy_ns[0], 0);
+            assert_eq!(
+                (snap.epoch, snap.completed, snap.busy_ns),
+                (8, 1, 50_000_000)
+            );
+        }
+        fn paused_old(rt: &RknpuRuntime) {
+            let snap = policy_read(rt).unwrap();
+            assert_eq!(rt.telemetry_snapshot().per_core_busy_ns[0], 0);
+            assert_eq!((snap.epoch, snap.completed, snap.busy_ns), (8, 0, 0));
+        }
+        let (old, mut control, mut worker) = PolicyRig::new(Some(paused_old));
+        NOW.set(40_000_000);
+        old.submit(0, || {
+            worker = old.resume(&mut control);
+            NOW.set(101_000_000);
+        });
+        let after_release = old.read();
+        assert_eq!((after_release.completed, after_release.busy_ns), (0, 0));
+        assert_eq!(old.rt.telemetry_snapshot().per_core_busy_ns[0], 61_000_000);
+
+        let (rig, mut ctl, _first) = PolicyRig::new(Some(paused));
+        let _worker = rig.resume(&mut ctl);
+        let base = rig.read();
+        rig.burst(0, 1, 50_000_000);
+        NOW.set(2 * WINDOW_NS);
+        check_window(base, rig.read(), 1, 50_000_000);
+    }
+
+    #[test]
+    fn policy_window_continuous_work_needs_no_drain() {
+        let (rig, mut ctl, mut worker) = PolicyRig::new(None);
+        NOW.set(40_000_000);
+        rig.submit(0, || {
+            worker = rig.resume(&mut ctl);
+            let base = rig.read();
+            rig.burst(1, 32, 3_000_000);
+            let mut mid = base;
+            // The 33rd job straddles the sample, with no idle core pair.
+            rig.submit(1, || {
+                NOW.set(2 * WINDOW_NS);
+                assert_eq!(ctl.meter.activity.lock().running, 3);
+                mid = rig.read();
+                check_window(base, mid, 32, WINDOW_NS);
+                NOW.set(201_000_000);
+            });
+            rig.burst(1, 31, 3_000_000);
+            NOW.set(3 * WINDOW_NS);
+            let end = rig.read();
+            check_window(mid, end, 32, 94_000_000);
+        });
+    }
+
+    #[test]
+    fn policy_activity_rejects_resume_between_epoch_and_counters() {
+        let (rig, mut control, _worker) = PolicyRig::new(None);
+        let initial = rig.read();
+        assert_eq!(
+            (initial.epoch, initial.completed, initial.busy_ns),
+            (7, 0, 0)
+        );
+        rig.burst(0, 30, 1_600_000);
+        rig.burst(0, 1, 1_900_000);
+        let mixed = sample_policy_activity(&rig.rt, 4, || {
+            let _worker = rig.resume(&mut control);
+            rig.burst(0, 1, 100_000);
         });
         assert!(mixed.is_none(), "mixed epoch sample: {mixed:?}");
-        let fresh = sample().unwrap();
+        let fresh = rig.read();
         assert_eq!(
             (fresh.epoch, fresh.completed, fresh.busy_ns),
-            (8, 32, 50_000_000)
+            (8, 1, 100_000)
         );
-        rt.quarantine();
-        assert!(sample().is_none());
+        let stats = rig.rt.telemetry_snapshot();
+        assert_eq!(
+            (stats.submit_ok, stats.per_core_busy_ns[0]),
+            (32, 50_000_000)
+        );
+        rig.rt.quarantine();
+        assert!(policy_read(&rig.rt).is_none());
     }
 
     #[test]

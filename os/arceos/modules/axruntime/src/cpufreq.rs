@@ -1245,6 +1245,32 @@ mod tests {
     }
 
     #[test]
+    fn policy_windows_after_resume_exclude_crossing_lease_and_recover() {
+        let sample = |epoch, completed, busy_ns| {
+            Some(ax_driver::NpuActivity {
+                cpu: 4,
+                epoch,
+                completed,
+                busy_ns,
+            })
+        };
+        let period = 100_000_000;
+        // Same counters as the driver's policy_window_* submission traces.
+        for (jobs, busy) in [(32, 4_100_000), (31, 3_100_000)] {
+            let mut prev = sample(7, 0, 0);
+            assert_eq!(super::demand_cpu(&mut prev, sample(8, 0, 0), period), None);
+            assert_eq!(
+                super::demand_cpu(&mut prev, sample(8, jobs, busy), period),
+                None
+            );
+            assert_eq!(
+                super::demand_cpu(&mut prev, sample(8, jobs + 32, busy + 50_000_000), period),
+                Some(4)
+            );
+        }
+    }
+
+    #[test]
     fn rejected_policy_sample_clears_baseline_before_next_full_window() {
         let sample = |epoch, completed, busy_ns| {
             Some(ax_driver::NpuActivity {
