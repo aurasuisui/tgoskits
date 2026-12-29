@@ -56,7 +56,7 @@ use crate::{
     ip_tos::{EgressIpTosKey, clear_egress_ip_tos, set_egress_ip_tos},
     options::{
         Configurable, GetSocketOption, SetSocketOption, TcpCongestionControl, TcpInfo,
-        TcpInfoOptions, TcpState,
+        TcpInfoOptions, TcpLinger, TcpState,
     },
     receive_starts_next_edge, request_poll,
     state::*,
@@ -91,6 +91,10 @@ pub struct TcpSocket {
 
     /// Shared socket options and blocking helpers.
     general: GeneralOptions,
+    linger: RawSpinLock<TcpLinger>,
+    // Serialize first observation with the SO_ERROR/read/write consumer under SOCKET_SET.
+    reset_seen: AtomicBool,
+    write_shutdown: AtomicBool,
     /// Pending Linux errno-style connection error.
     pending_error: AtomicI32,
     /// TCP_KEEPIDLE value in seconds.
@@ -130,6 +134,9 @@ impl TcpSocket {
             bound_registered: AtomicBool::new(false),
 
             general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
+            linger: RawSpinLock::new(TcpLinger::default()),
+            reset_seen: AtomicBool::new(false),
+            write_shutdown: AtomicBool::new(false),
             pending_error: AtomicI32::new(0),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
@@ -169,6 +176,9 @@ impl TcpSocket {
             bound_registered: AtomicBool::new(false),
 
             general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
+            linger: RawSpinLock::new(TcpLinger::default()),
+            reset_seen: AtomicBool::new(false),
+            write_shutdown: AtomicBool::new(false),
             pending_error: AtomicI32::new(0),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
@@ -334,9 +344,42 @@ impl TcpSocket {
         events
     }
 
+    // A received RST clears the tuple without setting smoltcp's FIN marker.
+    // Leave queued data readable before reporting the pending error to recv.
+    fn observe_reset(&self, socket: &mut smol::Socket) {
+        if socket.state() == smol::State::Closed
+            && self.state.get() == State::Connected
+            && socket.remote_endpoint().is_none()
+            && !self.reset_seen.load(Ordering::Relaxed)
+            && (!self.write_shutdown.load(Ordering::Relaxed)
+                || FIN_WAIT_READERS.lock().contains(&self.handle))
+            && !matches!(socket.peek(0), Err(smol::RecvError::Finished))
+        {
+            self.reset_seen.store(true, Ordering::Relaxed);
+            self.pending_error
+                .store(syscalls::Errno::ECONNRESET.into_raw(), Ordering::Release);
+        }
+    }
+
+    fn take_reset(&self, socket: &mut smol::Socket) -> NetResult {
+        self.observe_reset(socket);
+        if self.reset_seen.load(Ordering::Relaxed)
+            && self.pending_error.swap(0, Ordering::AcqRel) != 0
+        {
+            return Err(NetError::ConnectionReset);
+        }
+        Ok(())
+    }
+
     fn poll_stream(&self) -> IoEvents {
         let mut events = IoEvents::empty();
         self.with_smol_socket(|socket| {
+            self.observe_reset(socket);
+            events.set(
+                IoEvents::ERR,
+                self.pending_error.load(Ordering::Acquire) != 0,
+            );
+            events.set(IoEvents::HUP, self.reset_seen.load(Ordering::Relaxed));
             events.set(
                 IoEvents::IN,
                 !self.rx_closed.load(Ordering::Acquire)
@@ -364,7 +407,10 @@ impl Configurable for TcpSocket {
         use GetSocketOption as O;
 
         if let O::Error(error) = option {
-            **error = self.pending_error.swap(0, Ordering::AcqRel);
+            **error = self.with_smol_socket(|socket| {
+                self.observe_reset(socket);
+                self.pending_error.swap(0, Ordering::AcqRel)
+            });
             return Ok(true);
         }
 
@@ -373,6 +419,7 @@ impl Configurable for TcpSocket {
         }
 
         match option {
+            O::Linger(linger) => **linger = *self.linger.lock(),
             O::NoDelay(no_delay) => {
                 **no_delay = self.with_smol_socket(|socket| !socket.nagle_enabled());
             }
@@ -429,6 +476,13 @@ impl Configurable for TcpSocket {
         }
 
         match option {
+            O::Linger(value) => {
+                let mut linger = self.linger.lock();
+                linger.enabled = value.enabled;
+                if value.enabled {
+                    linger.seconds = value.seconds;
+                }
+            }
             O::NoDelay(no_delay) => {
                 self.with_smol_socket(|socket| {
                     socket.set_nagle_enabled(!no_delay);
@@ -601,6 +655,7 @@ impl SocketOps for TcpSocket {
                 accepted.local_endpoint,
                 accepted.remote_endpoint,
             );
+            *socket.linger.lock() = *self.linger.lock();
             socket.general.set_ip_tos(self.general.ip_tos());
             socket.sync_egress_ip_tos();
             debug!(
@@ -617,7 +672,10 @@ impl SocketOps for TcpSocket {
         }
         request_poll();
         let result = self.with_smol_socket(|socket| {
-            if !socket.is_active() {
+            self.take_reset(socket)?;
+            if self.reset_seen.load(Ordering::Relaxed) {
+                Err(NetError::BrokenPipe)
+            } else if !socket.is_active() {
                 Err(NetError::NotConnected)
             } else if !socket.can_send() {
                 Err(NetError::WouldBlock)
@@ -688,6 +746,7 @@ impl SocketOps for TcpSocket {
                     Ok(total)
                 }
             } else if !socket.may_recv() {
+                self.take_reset(socket)?;
                 Ok(0)
             } else {
                 Err(NetError::WouldBlock)
@@ -778,6 +837,12 @@ impl SocketOps for TcpSocket {
                     if how.has_write() {
                         self.with_smol_socket(|socket| {
                             debug!("TCP socket {}: shutting down write side", self.handle);
+                            if socket.state() == smol::State::Established {
+                                FIN_WAIT_READERS.lock().push(self.handle);
+                                self.write_shutdown.store(true, Ordering::Relaxed);
+                            } else if socket.state() == smol::State::CloseWait {
+                                self.write_shutdown.store(true, Ordering::Relaxed);
+                            }
                             socket.close();
                         });
                         request_poll();
@@ -912,6 +977,73 @@ impl TcpSocket {
     }
 }
 
+impl TcpSocket {
+    fn linger_seconds(&self) -> Option<u32> {
+        let linger = *self.linger.lock();
+        linger.enabled.then_some(linger.seconds)
+    }
+
+    /// Start final close after detaching the last file reference.
+    ///
+    /// Only a blocking socket with a positive timeout needs an OS wait.
+    /// The future owns the socket until the FIN is acknowledged. Dropping it
+    /// on timeout or interruption hands teardown to the normal orphan path.
+    pub fn into_linger(self) -> Option<(core::time::Duration, impl Future<Output = NetResult>)> {
+        let seconds = self.linger_seconds()?;
+        if seconds == 0 || self.general.nonblocking() {
+            return None;
+        }
+        let pending = self.with_smol_socket(|socket| {
+            if matches!(
+                socket.state(),
+                smol::State::Established | smol::State::SynReceived | smol::State::CloseWait
+            ) {
+                socket.close();
+            }
+            fin_pending(socket.state())
+        });
+        if !pending {
+            return None;
+        }
+        request_poll();
+        let wait = async move {
+            // A send queue of zero does not cover FIN. Register for TX state
+            // transitions and recheck under SOCKET_SET before parking.
+            crate::poll_socket_io(&self, IoEvents::OUT, false, || {
+                if self.with_smol_socket(|s| fin_pending(s.state())) {
+                    Err(NetError::WouldBlock)
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+        };
+        Some((core::time::Duration::from_secs(seconds.into()), wait))
+    }
+}
+
+// smoltcp clears its FIN marker when TIME-WAIT expires. Track only
+// SHUT_WR readers still waiting for the peer's FIN so a late read can
+// distinguish that expiry from an actual reset in FIN-WAIT-1/2.
+// All access nests inside SOCKET_SET. Drop unlinks before handle reuse.
+static FIN_WAIT_READERS: ax_sync::Mutex<Vec<SocketHandle>> = ax_sync::Mutex::new(Vec::new());
+
+pub(crate) fn observe_peer_fins(sockets: &smoltcp::iface::SocketSet<'_>) {
+    FIN_WAIT_READERS.lock().retain(|&handle| {
+        !matches!(
+            sockets.get::<smol::Socket>(handle).state(),
+            smol::State::TimeWait | smol::State::Closing
+        )
+    });
+}
+
+fn fin_pending(state: smol::State) -> bool {
+    matches!(
+        state,
+        smol::State::FinWait1 | smol::State::Closing | smol::State::LastAck
+    )
+}
+
 impl Drop for TcpSocket {
     fn drop(&mut self) {
         let endpoint = *self.bound_endpoint.lock();
@@ -919,33 +1051,24 @@ impl Drop for TcpSocket {
             LISTEN_TABLE.unlisten(endpoint);
         }
 
+        let abort = self.linger_seconds() == Some(0);
         let should_orphan = self.with_smol_socket(|socket| {
-            let state = socket.state();
-            let should_orphan = matches!(
-                state,
-                smol::State::Established
-                    | smol::State::CloseWait
-                    | smol::State::FinWait1
-                    | smol::State::FinWait2
-                    | smol::State::Closing
-                    | smol::State::LastAck
-                    | smol::State::TimeWait
-            ) || socket.send_queue() > 0;
-            if matches!(
-                state,
-                smol::State::Established
-                    | smol::State::SynSent
-                    | smol::State::SynReceived
-                    | smol::State::CloseWait
-                    | smol::State::FinWait1
-                    | smol::State::FinWait2
-                    | smol::State::Closing
-                    | smol::State::LastAck
-            ) {
-                debug!("TCP socket {}: closing on drop", self.handle);
-                socket.close();
+            use smol::State::*;
+            if self.write_shutdown.load(Ordering::Relaxed) {
+                FIN_WAIT_READERS.lock().retain(|h| *h != self.handle);
             }
-            should_orphan
+            match socket.state() {
+                Closed | Listen | SynSent => false,
+                TimeWait => true,
+                SynReceived | Established | CloseWait | FinWait1 | FinWait2 | Closing | LastAck => {
+                    if abort {
+                        socket.abort();
+                    } else {
+                        socket.close();
+                    }
+                    true
+                }
+            }
         });
 
         // Unbind from API layer (port registry, etc.)
@@ -1179,9 +1302,9 @@ mod tests {
 
     use smoltcp::{
         iface::{Config, Interface, PollIngressSingleResult, PollResult},
-        phy::{Loopback, Medium},
+        phy::{Device, DeviceCapabilities, Loopback, Medium, TxToken},
         time::Instant,
-        wire::{HardwareAddress, IpCidr, Ipv4Address},
+        wire::{HardwareAddress, IpCidr, Ipv4Address, Ipv4Packet, TcpPacket},
     };
 
     use super::*;
@@ -1204,11 +1327,12 @@ mod tests {
         }
     }
 
-    fn poll_tcp_pair(interface: &mut Interface, device: &mut Loopback, now: Instant) {
+    fn poll_tcp_pair(interface: &mut Interface, device: &mut impl Device, now: Instant) {
         let mut sockets = SOCKET_SET.inner.lock();
         for _ in 0..32 {
             let ingress = interface.poll_ingress_single(now, device, &mut sockets);
             let egress = interface.poll_egress(now, device, &mut sockets);
+            observe_peer_fins(&sockets);
             if ingress == PollIngressSingleResult::None && egress == PollResult::None {
                 return;
             }
@@ -1216,11 +1340,333 @@ mod tests {
         panic!("TCP pair did not become idle");
     }
 
+    // Every test interface drives the global socket set. Serialize these
+    // fixtures so another interface cannot consume a packet under test.
+    static LOOPBACK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct Wire {
+        device: Loopback,
+        blocked: bool,
+        flags: Vec<(bool, bool)>,
+    }
+
+    struct Tap<'a>(<Loopback as Device>::TxToken<'a>, &'a mut Vec<(bool, bool)>);
+
+    impl TxToken for Tap<'_> {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            self.0.consume(len, |bytes| {
+                let result = f(bytes);
+                let ip = Ipv4Packet::new_checked(&*bytes).unwrap();
+                let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                self.1.push((tcp.fin(), tcp.rst()));
+                result
+            })
+        }
+    }
+
+    impl Device for Wire {
+        type RxToken<'a> = <Loopback as Device>::RxToken<'a>;
+        type TxToken<'a> = Tap<'a>;
+
+        fn receive(&mut self, now: Instant) -> Option<(Self::RxToken<'_>, Tap<'_>)> {
+            let (rx, tx) = self.device.receive(now)?;
+            Some((rx, Tap(tx, &mut self.flags)))
+        }
+
+        fn transmit(&mut self, now: Instant) -> Option<Tap<'_>> {
+            if self.blocked {
+                return None;
+            }
+            Some(Tap(self.device.transmit(now)?, &mut self.flags))
+        }
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            self.device.capabilities()
+        }
+    }
+
+    fn init_poll_service() {
+        crate::SERVICE.call_once(|| {
+            let routes = Arc::new(ax_sync::RawSpinRwLock::new(crate::RouteTable::new()));
+            let control = crate::NET_CONTROL.call_once(|| {
+                Arc::new(crate::NetControl::new(
+                    Vec::new(),
+                    routes.clone(),
+                    Vec::new(),
+                ))
+            });
+            ax_sync::Mutex::new(crate::Service::new(
+                crate::Router::new(routes),
+                control.clone(),
+            ))
+        });
+    }
+
+    fn set_linger(socket: &TcpSocket, seconds: Option<u32>) {
+        socket
+            .set_option(SetSocketOption::Linger(&TcpLinger {
+                enabled: seconds.is_some(),
+                seconds: seconds.unwrap_or_default(),
+            }))
+            .unwrap();
+    }
+
+    fn error(socket: &TcpSocket) -> i32 {
+        let mut err = 0;
+        socket.get_option(GetSocketOption::Error(&mut err)).unwrap();
+        err
+    }
+
+    fn reap(handle: SocketHandle, now: Instant, expected_live: bool) {
+        let mut sockets = SOCKET_SET.inner.lock();
+        crate::orphan::reap_orphans(now, &mut sockets);
+        assert_eq!(sockets.iter().any(|(h, _)| h == handle), expected_live);
+    }
+
     #[test]
-    fn consuming_receive_window_publishes_progress_after_an_early_poll() {
-        let pair = TcpPair([TcpSocket::new(), TcpSocket::new()]);
-        let [receiver, sender] = &pair.0;
-        for socket in &pair.0 {
+    fn zero_linger_retries_reset_and_reports_it_once() {
+        let _guard = LOOPBACK.lock().unwrap();
+        for mode in 0..4 {
+            let ([peer, closing], mut iface, mut wire, now) = connected_pair();
+            set_linger(&closing, Some(0));
+            match mode {
+                1 => {
+                    peer.with_smol_socket(|s| s.send_slice(b"unread").unwrap());
+                    poll_tcp_pair(&mut iface, &mut wire, now);
+                    assert_eq!(closing.recv_available().unwrap(), 6);
+                }
+                2 => {
+                    closing.with_smol_socket(|s| s.send_slice(b"pending").unwrap());
+                }
+                3 => {
+                    closing.with_smol_socket(|s| s.send_slice(b"data").unwrap());
+                    poll_tcp_pair(&mut iface, &mut wire, now);
+                }
+                _ => {}
+            }
+            wire.flags.clear();
+            let handle = closing.handle;
+            let first = Arc::new(closing);
+            let last = first.clone();
+            drop(first);
+            assert_eq!(
+                last.with_smol_socket(|s| s.state()),
+                smol::State::Established
+            );
+            assert!(Arc::into_inner(last).unwrap().into_linger().is_none());
+            wire.blocked = true;
+            iface.poll_egress(now, &mut wire, &mut SOCKET_SET.inner.lock());
+            reap(handle, now, true);
+            assert!(wire.flags.is_empty());
+            wire.blocked = false;
+            iface.poll_egress(now, &mut wire, &mut SOCKET_SET.inner.lock());
+            reap(handle, now, false);
+            poll_tcp_pair(&mut iface, &mut wire, now);
+            assert_eq!(wire.flags, [(false, true)]);
+            assert!(peer.poll().contains(IoEvents::ERR));
+            let recv = || peer.try_recv(&mut [0; 4][..], &mut RecvOptions::default());
+            let send = || peer.try_send(&b"x"[..], &mut SendOptions::default());
+            match mode {
+                1 => assert_eq!(error(&peer), syscalls::Errno::ECONNRESET.into_raw()),
+                2 => assert_eq!(send(), Err(NetError::ConnectionReset)),
+                _ => {
+                    if mode == 3 {
+                        assert_eq!(recv(), Ok(4));
+                    }
+                    assert_eq!(recv(), Err(NetError::ConnectionReset));
+                }
+            }
+            assert_eq!(error(&peer), 0);
+            assert_eq!(recv(), Ok(0));
+            assert_eq!(send(), Err(NetError::BrokenPipe));
+            assert!(!peer.poll().contains(IoEvents::ERR));
+        }
+        let ([peer, closing], ..) = connected_pair();
+        let handle = closing.handle;
+        set_linger(&closing, Some(0));
+        drop(closing);
+        reap(handle, Instant::from_secs(60), false);
+        peer.with_smol_socket(|s| s.abort());
+    }
+
+    #[test]
+    fn linger_fin_wait_ends_on_ack_or_deadline_without_reset() {
+        let _guard = LOOPBACK.lock().unwrap();
+        init_poll_service();
+        for (seconds, nonblock, stall) in [
+            (None, false, false),
+            (Some(1), false, false),
+            (Some(1), false, true),
+            (Some(1), true, false),
+        ] {
+            let ([peer, closing], mut iface, mut wire, now) = connected_pair();
+            set_linger(&closing, Some(7));
+            set_linger(&closing, seconds);
+            let mut value = TcpLinger::default();
+            closing
+                .get_option(GetSocketOption::Linger(&mut value))
+                .unwrap();
+            assert_eq!(value.enabled, seconds.is_some());
+            assert_eq!(value.seconds, seconds.unwrap_or(7));
+            closing
+                .set_option(SetSocketOption::NonBlocking(&nonblock))
+                .unwrap();
+            if stall {
+                closing.with_smol_socket(|s| s.send_slice(&[1; 40]).unwrap());
+                poll_tcp_pair(&mut iface, &mut wire, now);
+                assert_eq!(closing.with_smol_socket(|s| s.send_queue()), 8);
+            }
+            wire.flags.clear();
+            let handle = closing.handle;
+            if let Some((timeout, wait)) = closing.into_linger() {
+                assert_eq!(seconds, Some(1));
+                assert!(!nonblock);
+                assert_eq!(timeout, core::time::Duration::from_secs(1));
+                let mut wait = core::pin::pin!(wait);
+                let mut cx = core::task::Context::from_waker(Waker::noop());
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+                poll_tcp_pair(&mut iface, &mut wire, now);
+                crate::drain_deferred_poll_wakes();
+                if stall {
+                    // The window is still shut at the OS deadline. Cancellation
+                    // must leave the unacknowledged bytes with an orphan.
+                    poll_tcp_pair(&mut iface, &mut wire, Instant::from_secs(1));
+                    assert!(wait.as_mut().poll(&mut cx).is_pending());
+                } else {
+                    assert_eq!(wait.as_mut().poll(&mut cx), core::task::Poll::Ready(Ok(())));
+                }
+            } else {
+                assert!(nonblock || seconds.is_none());
+            }
+            let now = if stall { Instant::from_secs(1) } else { now };
+            reap(handle, now, true);
+            if stall {
+                assert_eq!(
+                    peer.try_recv(&mut [0; 32][..], &mut RecvOptions::default()),
+                    Ok(32)
+                );
+            }
+            poll_tcp_pair(&mut iface, &mut wire, now);
+            if stall {
+                assert_eq!(
+                    peer.try_recv(&mut [0; 8][..], &mut RecvOptions::default()),
+                    Ok(8)
+                );
+                poll_tcp_pair(&mut iface, &mut wire, now);
+            }
+            assert!(wire.flags.contains(&(true, false)));
+            assert!(!wire.flags.iter().any(|f| f.1));
+            assert_eq!(
+                peer.try_recv(&mut [0; 1][..], &mut RecvOptions::default()),
+                Ok(0)
+            );
+            assert_eq!(error(&peer), 0);
+            let other = peer.handle;
+            drop(peer);
+            poll_tcp_pair(&mut iface, &mut wire, now);
+            reap(other, now, false);
+            reap(handle, Instant::from_secs(60), false);
+        }
+    }
+
+    #[test]
+    fn linger_accept_inherits_and_unconnected_close_sends_nothing() {
+        let _guard = LOOPBACK.lock().unwrap();
+        init_poll_service();
+        let listener = TcpSocket::new();
+        set_linger(&listener, Some(0));
+        listener.listen(2).unwrap();
+        let endpoint = listener.bound_endpoint().unwrap();
+        let now = Instant::from_secs(0);
+        let address = Ipv4Address::new(127, 0, 0, 1);
+        let mut wire = Wire {
+            device: Loopback::new(Medium::Ip),
+            blocked: false,
+            flags: Vec::new(),
+        };
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut wire, now);
+        iface.update_ip_addrs(|a| a.push(IpCidr::new(address.into(), 8)).unwrap());
+        let peer = TcpSocket::new();
+        peer.with_smol_socket(|s| {
+            s.connect(iface.context(), (address, endpoint.port), 32109)
+                .unwrap()
+        });
+        LISTEN_TABLE.incoming_tcp_packet(
+            (address, 32109).into(),
+            (address, endpoint.port).into(),
+            &mut SOCKET_SET.inner.lock(),
+        );
+        poll_tcp_pair(&mut iface, &mut wire, now);
+        let child = listener.try_accept().unwrap();
+        set_linger(&listener, Some(3));
+        let mut value = TcpLinger::default();
+        child
+            .get_option(GetSocketOption::Linger(&mut value))
+            .unwrap();
+        assert_eq!(
+            value,
+            TcpLinger {
+                enabled: true,
+                seconds: 0
+            }
+        );
+        let idle = TcpSocket::new();
+        set_linger(&idle, Some(0));
+        set_linger(&listener, Some(0));
+        wire.flags.clear();
+        drop(idle);
+        drop(listener);
+        assert!(LISTEN_TABLE.can_listen(endpoint));
+        poll_tcp_pair(&mut iface, &mut wire, now);
+        assert!(wire.flags.is_empty());
+        drop(child);
+        poll_tcp_pair(&mut iface, &mut wire, now);
+        assert_eq!(wire.flags, [(false, true)]);
+        crate::orphan::reap_orphans(now, &mut SOCKET_SET.inner.lock());
+        let udp = crate::udp::UdpSocket::new();
+        assert_eq!(
+            udp.get_option(GetSocketOption::Linger(&mut value)),
+            Err(NetError::ProtocolOptionUnsupported)
+        );
+        assert_eq!(
+            udp.set_option(SetSocketOption::Linger(&value)),
+            Err(NetError::ProtocolOptionUnsupported)
+        );
+    }
+
+    #[test]
+    fn linger_shutdown_preserves_eof_after_time_wait() {
+        let _guard = LOOPBACK.lock().unwrap();
+        let ([reader, peer], mut iface, mut wire, now) = connected_pair();
+        set_linger(&reader, Some(0));
+        reader.shutdown(Shutdown::Write).unwrap();
+        poll_tcp_pair(&mut iface, &mut wire, now);
+        assert_eq!(
+            reader.with_smol_socket(|s| s.state()),
+            smol::State::FinWait2
+        );
+        drop(peer);
+        poll_tcp_pair(&mut iface, &mut wire, now);
+        assert_eq!(
+            reader.with_smol_socket(|s| s.state()),
+            smol::State::TimeWait
+        );
+        poll_tcp_pair(&mut iface, &mut wire, Instant::from_secs(61));
+        assert_eq!(reader.with_smol_socket(|s| s.state()), smol::State::Closed);
+        assert_eq!(
+            reader.try_recv(&mut [0; 1][..], &mut RecvOptions::default()),
+            Ok(0)
+        );
+        assert_eq!(error(&reader), 0);
+        drop(reader);
+        crate::orphan::reap_orphans(Instant::from_secs(61), &mut SOCKET_SET.inner.lock());
+        assert!(!wire.flags.iter().any(|f| f.1));
+    }
+
+    fn connected_pair() -> ([TcpSocket; 2], Interface, Wire, Instant) {
+        let pair = [TcpSocket::new(), TcpSocket::new()];
+        let [receiver, sender] = &pair;
+        for socket in &pair {
             socket.with_smol_socket(|socket| {
                 *socket = smol::Socket::new(
                     smol::SocketBuffer::new(vec![0; 32]),
@@ -1233,7 +1679,11 @@ mod tests {
 
         let now = Instant::from_millis(0);
         let address = Ipv4Address::new(127, 0, 0, 1);
-        let mut device = Loopback::new(Medium::Ip);
+        let mut device = Wire {
+            device: Loopback::new(Medium::Ip),
+            blocked: false,
+            flags: Vec::new(),
+        };
         let mut interface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, now);
         interface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(address.into(), 8)).unwrap());
         receiver.with_smol_socket(|socket| socket.listen((address, 32100)).unwrap());
@@ -1244,6 +1694,17 @@ mod tests {
         });
         poll_tcp_pair(&mut interface, &mut device, now);
         receiver.state.set(State::Connected);
+        sender.state.set(State::Connected);
+        device.flags.clear();
+        (pair, interface, device, now)
+    }
+
+    #[test]
+    fn consuming_receive_window_publishes_progress_after_an_early_poll() {
+        let _guard = LOOPBACK.lock().unwrap();
+        let (sockets, mut interface, mut device, now) = connected_pair();
+        let pair = TcpPair(sockets);
+        let [receiver, sender] = &pair.0;
         sender.with_smol_socket(|socket| assert_eq!(socket.send_slice(&[0x5a; 40]), Ok(40)));
         poll_tcp_pair(&mut interface, &mut device, now);
         assert_eq!(receiver.with_smol_socket(|socket| socket.recv_queue()), 32);

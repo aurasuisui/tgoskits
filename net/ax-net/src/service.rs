@@ -1078,6 +1078,7 @@ impl Service {
         self.dhcp_server_replies = dhcp_server_replies;
         let socket_state_changed =
             self.iface.poll(timestamp, &mut self.router, sockets) == PollResult::SocketStateChanged;
+        crate::tcp::observe_peer_fins(sockets);
         let dhcp_poll_next = self.poll_dhcp(timestamp);
 
         // Reap orphaned TCP sockets using the SocketSet already held by poll_until_idle().
@@ -1091,12 +1092,14 @@ impl Service {
     }
 
     pub fn next_poll_at(&mut self, sockets: &SocketSet) -> Option<Instant> {
-        match (self.iface.poll_at(now(), sockets), self.next_dhcp_poll_at()) {
-            (Some(interface), Some(dhcp)) => Some(core::cmp::min(interface, dhcp)),
-            (Some(interface), None) => Some(interface),
-            (None, Some(dhcp)) => Some(dhcp),
-            (None, None) => None,
-        }
+        [
+            self.iface.poll_at(now(), sockets),
+            self.next_dhcp_poll_at(),
+            crate::orphan::next_expiry(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn next_dhcp_poll_at(&self) -> Option<Instant> {

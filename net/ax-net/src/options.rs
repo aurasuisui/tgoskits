@@ -119,6 +119,15 @@ pub enum TcpCongestionControl {
     None,
 }
 
+/// SO_LINGER policy. Disabling it preserves the last configured seconds for readback.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TcpLinger {
+    /// Whether final close applies the timeout.
+    pub enabled: bool,
+    /// Zero requests an abortive close when enabled.
+    pub seconds: u32,
+}
+
 macro_rules! define_options {
     ($($name:ident($value:ty),)*) => {
         /// Operation to get a socket option.
@@ -254,6 +263,7 @@ define_options! {
     ReuseAddress(bool),
     ReusePort(bool),
     Error(i32),
+    Linger(TcpLinger),
     DontRoute(bool),
     SendBuffer(usize),
     ReceiveBuffer(usize),
