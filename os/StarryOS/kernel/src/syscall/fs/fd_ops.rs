@@ -739,7 +739,7 @@ pub fn sys_close_range(
     }
     drop(fd_table);
     for f in closing {
-        crate::file::release_locks_on_close(f);
+        crate::file::close_descriptor(f);
     }
 
     Ok(0)
@@ -829,7 +829,7 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> StarryResult<isiz
     // the write lock is released — otherwise every dup2()/dup3() that replaces
     // an open fd self-deadlocks (shell pipeline redirection, etc.).
     if let Some(prev) = prev {
-        crate::file::release_locks_on_close(prev);
+        crate::file::close_descriptor(prev);
     }
 
     Ok(new_fd as _)
@@ -995,6 +995,56 @@ fn pipe_size_rounding_and_rejection_rules_hold_for_test() -> bool {
         && set_pipe_size(&read_end, 1024 * 1024 + 1).is_err()
         // Zero rounds up to a single page.
         && matches!(set_pipe_size(&read_end, 0), Ok(4096))
+}
+
+#[cfg(all(test, not(axtest)))]
+mod tests {
+    use alloc::sync::Arc;
+
+    use ax_net::{
+        options::{Configurable, GetSocketOption, SetSocketOption, TcpLinger},
+        tcp::TcpSocket,
+    };
+
+    use crate::file::{FileDescriptor, FileTable, Socket, close_descriptor};
+
+    #[test]
+    fn tcp_linger_survives_dup_replacement_and_fork() {
+        let mut table = FileTable::new();
+        let tcp = TcpSocket::new();
+        let linger = TcpLinger {
+            enabled: true,
+            seconds: 0,
+        };
+        tcp.set_option(SetSocketOption::Linger(&linger)).unwrap();
+        let file = Arc::new(Socket::new(tcp.into(), linux_raw_sys::net::AF_INET));
+        let weak = Arc::downgrade(&file);
+        assert!(
+            table
+                .add(FileDescriptor {
+                    inner: file,
+                    cloexec: false
+                })
+                .is_ok()
+        );
+        let copy = table.get(0).unwrap().clone();
+        assert!(table.add(copy).is_ok());
+        let mut child = table.clone();
+        close_descriptor(table.remove(0).unwrap());
+        let replaced = table.remove(1).unwrap();
+        assert!(table.add_at(1, child.get(0).unwrap().clone()).is_ok());
+        close_descriptor(replaced);
+        close_descriptor(child.remove(1).unwrap());
+        close_descriptor(table.remove(1).unwrap());
+        let mut value = TcpLinger::default();
+        weak.upgrade()
+            .unwrap()
+            .get_option(GetSocketOption::Linger(&mut value))
+            .unwrap();
+        assert_eq!(value, linger);
+        close_descriptor(child.remove(0).unwrap());
+        assert!(weak.upgrade().is_none());
+    }
 }
 
 #[cfg(all(test, axtest))]

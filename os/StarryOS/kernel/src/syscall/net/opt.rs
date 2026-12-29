@@ -5,15 +5,15 @@ use ax_net::{
     InterfaceId, SocketOps,
     options::{
         Configurable, GetSocketOption, Ipv4MulticastInterface, Ipv4MulticastMembership,
-        SetSocketOption, TcpCongestionControl, TcpInfo, TcpInfoOptions, TcpState,
+        SetSocketOption, TcpCongestionControl, TcpInfo, TcpInfoOptions, TcpLinger, TcpState,
     },
 };
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::net::{
     AF_INET6, IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP, IP_MULTICAST_IF, IP_MULTICAST_LOOP,
     IP_MULTICAST_TTL, IP_TOS, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY,
-    TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK,
-    TCPI_OPT_SYN_DATA, TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
+    TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK, TCPI_OPT_SYN_DATA,
+    TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
 };
 
 use crate::{
@@ -31,6 +31,46 @@ const IFNAMSIZ: usize = 16;
 
 // Linux stores congestion-control names in a fixed 16-byte field.
 const TCP_CA_NAME_MAX: usize = 16;
+
+// Linux stores linger in jiffies. A negative input saturates to
+// MAX_SCHEDULE_TIMEOUT, then narrows to a signed int on readback. Use
+// the 64-bit, HZ=250 ABI of the reference kernel, never zero (abort).
+const MAX_LINGER_SECONDS: u32 = (i64::MAX / 250) as u32;
+
+fn read_linger(
+    len: socklen_t,
+    read: impl FnOnce(bool) -> StarryResult<[i32; 2]>,
+) -> StarryResult<TcpLinger> {
+    if (len as i32) < 4 {
+        return Err(StarryError::InvalidInput);
+    }
+    // SOL_SOCKET probes the integer prefix before the SO_LINGER size check.
+    let short = len < 8;
+    let [enabled, seconds] = read(short)?;
+    if short {
+        return Err(StarryError::InvalidInput);
+    }
+    Ok(TcpLinger {
+        enabled: enabled != 0,
+        seconds: u32::try_from(seconds).unwrap_or(MAX_LINGER_SECONDS),
+    })
+}
+
+fn write_linger(
+    linger: TcpLinger,
+    len: socklen_t,
+    write: impl FnOnce(&[u8]) -> StarryResult<()>,
+) -> StarryResult<socklen_t> {
+    if (len as i32) < 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    let value = [i32::from(linger.enabled), linger.seconds as i32];
+    let len = len.min(core::mem::size_of_val(&value) as socklen_t);
+    if len != 0 {
+        write(&bytemuck::bytes_of(&value)[..len as usize])?;
+    }
+    Ok(len)
+}
 
 fn read_int_sockopt(
     current: &crate::task::UserTaskRef,
@@ -67,18 +107,33 @@ fn read_multicast_request(
     }
     // in_addr, ip_mreq and ip_mreqn are distinguished by the supplied length.
     // Read network-order addresses as bytes, and only the ifindex as native int.
-    let copy_len = if optlen >= 12 { 12 } else if optlen >= 8 { 8 } else { 4 };
+    let copy_len = if optlen >= 12 {
+        12
+    } else if optlen >= 8 {
+        8
+    } else {
+        4
+    };
     let bytes = optval.read_slice(current, copy_len)?;
-    let address = |offset: usize| Ipv4Addr::new(
-        bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3],
-    );
+    let address = |offset: usize| {
+        Ipv4Addr::new(
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        )
+    };
     let index = if copy_len == 12 {
         i32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])
     } else {
         0
     };
     Ok(Ipv4MulticastMembership {
-        group: if copy_len >= 8 { address(0) } else { Ipv4Addr::UNSPECIFIED },
+        group: if copy_len >= 8 {
+            address(0)
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        },
         interface: Ipv4MulticastInterface {
             address: address(if copy_len >= 8 { 4 } else { 0 }),
             interface: (index != 0).then_some(InterfaceId::new(index as u32)),
@@ -412,6 +467,7 @@ macro_rules! call_dispatch {
             (SOL_SOCKET, SO_REUSEADDR) => ReuseAddress as IntBool,
             (SOL_SOCKET, SO_REUSEPORT) => ReusePort as IntBool,
             (SOL_SOCKET, SO_ERROR) => Error,
+            (SOL_SOCKET, SO_LINGER) => Linger,
             (SOL_SOCKET, SO_DONTROUTE) => DontRoute as IntBool,   // stored but routing logic ignores it
             (SOL_SOCKET, SO_SNDBUF) => SendBuffer as Int<usize>,  // TODO: set is no-op, smoltcp uses fixed buffer
             (SOL_SOCKET, SO_RCVBUF) => ReceiveBuffer as Int<usize>,// TODO: set is no-op, smoltcp uses fixed buffer
@@ -442,7 +498,6 @@ macro_rules! call_dispatch {
             // smoltcp does not model path-MTU discovery, so it has no wire effect.
             (PROTO_IP, linux_raw_sys::net::IP_MTU_DISCOVER) => IpMtuDiscover as Int<u8>,
             // ---- Not yet implemented (add as needed) ----
-            // (SOL_SOCKET, SO_LINGER) => ...,         // TODO: needs close() linger semantics
             // (SOL_SOCKET, SO_RCVLOWAT) => ...,       // TODO: needs kernel support
             // (SOL_SOCKET, SO_SNDLOWAT) => ...,       // TODO: needs kernel support
             // (PROTO_TCP, TCP_CORK) => ...,           // TODO: needs smoltcp support
@@ -579,7 +634,10 @@ pub fn sys_getsockopt(
     }
 
     if level == PROTO_IP
-        && matches!(optname, IP_MULTICAST_IF | IP_MULTICAST_TTL | IP_MULTICAST_LOOP)
+        && matches!(
+            optname,
+            IP_MULTICAST_IF | IP_MULTICAST_TTL | IP_MULTICAST_LOOP
+        )
     {
         let bytes = match optname {
             IP_MULTICAST_IF => {
@@ -658,6 +716,14 @@ pub fn sys_getsockopt(
     }
 
     macro_rules! dispatch {
+        (Linger) => {
+            let mut linger = TcpLinger::default();
+            socket.get_option(GetSocketOption::Linger(&mut linger))?;
+            let written = write_linger(linger, optlen, |bytes| {
+                Ok(vm_write_slice(current, optval.as_ptr(), bytes)?)
+            })?;
+            optlen_ptr.write(current, written)?;
+        };
         ($which:ident) => {
             let mut val = Default::default();
             socket.get_option(GetSocketOption::$which(&mut val))?;
@@ -805,7 +871,8 @@ pub fn sys_setsockopt(
         match optname {
             IP_MULTICAST_IF => {
                 let interface = read_multicast_request(current, optval, optlen)?.interface;
-                socket.set_option(SetSocketOption::Ipv4MulticastInterface(&interface))
+                socket
+                    .set_option(SetSocketOption::Ipv4MulticastInterface(&interface))
                     .map_err(|error| multicast_option_error(error, Errno::EADDRNOTAVAIL))?;
                 return Ok(0);
             }
@@ -830,11 +897,19 @@ pub fn sys_setsockopt(
                 }
                 let membership = read_multicast_request(current, optval, optlen)?;
                 let (option, missing) = if optname == IP_ADD_MEMBERSHIP {
-                    (SetSocketOption::AddIpv4Membership(&membership), Errno::ENODEV)
+                    (
+                        SetSocketOption::AddIpv4Membership(&membership),
+                        Errno::ENODEV,
+                    )
                 } else {
-                    (SetSocketOption::DropIpv4Membership(&membership), Errno::EADDRNOTAVAIL)
+                    (
+                        SetSocketOption::DropIpv4Membership(&membership),
+                        Errno::EADDRNOTAVAIL,
+                    )
                 };
-                socket.set_option(option).map_err(|error| multicast_option_error(error, missing))?;
+                socket
+                    .set_option(option)
+                    .map_err(|error| multicast_option_error(error, missing))?;
                 return Ok(0);
             }
             _ => {}
@@ -875,6 +950,19 @@ pub fn sys_setsockopt(
     }
 
     macro_rules! dispatch {
+        (Linger) => {
+            if !matches!(&**socket, ax_net::Socket::Tcp(_)) {
+                return Err(Errno::ENOPROTOOPT.into());
+            }
+            let linger = read_linger(optlen, |short| {
+                if short {
+                    Ok([optval.cast::<i32>().read(current)?, 0])
+                } else {
+                    optval.cast::<[i32; 2]>().read(current)
+                }
+            })?;
+            socket.set_option(SetSocketOption::Linger(&linger))?;
+        };
         ($which:ident) => {
             let mut val = get(current, optval, optlen)?;
             socket.set_option(SetSocketOption::$which(&mut val))?;
@@ -928,5 +1016,89 @@ mod tests {
     #[test]
     fn net_opt_normalization_rules_hold() {
         assert!(super::net_opt_normalization_rules_hold_for_test());
+    }
+
+    #[test]
+    fn tcp_linger_dispatch() {
+        fn route() -> crate::StarryResult<()> {
+            use super::*;
+            macro_rules! dispatch {
+                (Linger) => {};
+                ($which:ident as $conv:ty) => {
+                    panic!("{}", core::any::type_name::<$conv>())
+                };
+                ($($other:tt)*) => {
+                    panic!("wrong socket option")
+                };
+            }
+            call_dispatch!(
+                dispatch,
+                (
+                    linux_raw_sys::net::SOL_SOCKET,
+                    linux_raw_sys::net::SO_LINGER
+                )
+            );
+            Ok(())
+        }
+        route().unwrap();
+    }
+
+    #[test]
+    fn tcp_linger_abi() {
+        use super::*;
+        for len in [0, 3, 4, 7, 8, 12, u32::MAX] {
+            let err = read_linger(len, |_| Err(StarryError::BadAddress)).unwrap_err();
+            assert_eq!(
+                err.linux_errno(),
+                if (4..=i32::MAX as u32).contains(&len) {
+                    Errno::EFAULT
+                } else {
+                    Errno::EINVAL
+                }
+            );
+            let result = read_linger(len, |short| {
+                assert_eq!(short, len < 8);
+                Ok([1, 1])
+            });
+            if len == 8 || len == 12 {
+                assert_eq!(result.unwrap().seconds, 1);
+            } else {
+                assert_eq!(result.unwrap_err().linux_errno(), Errno::EINVAL);
+            }
+        }
+        for (on, secs, expected) in [
+            (0, 0, 0),
+            (-7, -1, -1752346657),
+            (1, 0, 0),
+            (2, 1, 1),
+            (1, i32::MAX, i32::MAX),
+        ] {
+            let linger = read_linger(8, |_| Ok([on, secs])).unwrap();
+            for len in [0, 1, 4, 7, 8, 16] {
+                let mut buf = [0x55; 16];
+                let n = write_linger(linger, len, |bytes| {
+                    buf[..bytes.len()].copy_from_slice(bytes);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(n, len.min(8));
+                let want = [i32::from(on != 0), expected];
+                assert_eq!(&buf[..n as usize], &bytemuck::bytes_of(&want)[..n as usize]);
+                assert!(buf[n as usize..].iter().all(|b| *b == 0x55));
+            }
+            assert_eq!(write_linger(linger, 0, |_| panic!()).unwrap(), 0);
+            assert_eq!(
+                write_linger(linger, 8, |_| Err(StarryError::BadAddress))
+                    .unwrap_err()
+                    .linux_errno(),
+                Errno::EFAULT
+            );
+            assert_eq!(
+                write_linger(linger, u32::MAX, |_| panic!())
+                    .unwrap_err()
+                    .linux_errno(),
+                Errno::EINVAL
+            );
+        }
     }
 }

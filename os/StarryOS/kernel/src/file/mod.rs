@@ -906,12 +906,32 @@ pub fn add_file_like(f: Arc<dyn FileLike>, cloexec: bool) -> crate::StarryResult
     Ok(added.map_err(|_| StarryError::TooManyOpenFiles)? as c_int)
 }
 
+/// Sleepable descriptor removal (close, close_range and dup replacement).
+/// Call only after releasing the table lock. Exit and generic Drop never wait.
+pub(crate) fn close_descriptor(fd: FileDescriptor) {
+    if fd.inner.is::<Socket>() {
+        // Socket has no per-close hook, inode locks or inotify path.
+        // into_inner consumes this reference atomically even with concurrent
+        // closes and weak lookup-cache entries. A count snapshot cannot.
+        if let Some(socket) = fd
+            .inner
+            .downcast_arc::<Socket>()
+            .ok()
+            .and_then(Arc::into_inner)
+        {
+            socket.close_with_linger();
+        }
+    } else {
+        release_locks_on_close(fd);
+    }
+}
+
 /// Close a file by `fd`.
 pub fn close_file_like(fd: c_int) -> StarryResult {
     let removed = current_fd_table().write().remove(fd as usize);
     if let Some(f) = removed {
         debug!("close_file_like <= count: {}", Arc::strong_count(&f.inner));
-        release_locks_on_close(f);
+        close_descriptor(f);
         return Ok(());
     }
     Err(StarryError::BadFileDescriptor)

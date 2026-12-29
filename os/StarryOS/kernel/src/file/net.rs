@@ -90,6 +90,16 @@ impl Socket {
         }
     }
 
+    pub(super) fn close_with_linger(self) {
+        if let SocketInner::Tcp(tcp) = self.inner
+            && let Some((timeout, wait)) = tcp.into_linger()
+        {
+            // The descriptor is already gone. Timeout and signal cancellation
+            // both leave FIN processing to the protocol executor.
+            let _ = block_on_user_timeout(&current_user_task(), Some(timeout), wait);
+        }
+    }
+
     /// Copies a task-owned source into kernel memory before entering ax-net.
     ///
     /// Some transports invoke `Read` callbacks while holding IRQ-safe spin
