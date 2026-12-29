@@ -2118,6 +2118,15 @@ fn uts_name_proc_file(fs: &Arc<SimpleFs>, field: UtsNameField) -> Arc<SimpleFile
     )
 }
 
+#[cfg(feature = "rknpu")]
+fn rknpu_proc_file(fs: Arc<SimpleFs>) -> Arc<SpecialFsFile<SeqObject>> {
+    SpecialFsFile::new_regular_with_perm(
+        fs,
+        SeqObject::new(|| Ok(crate::pseudofs::dev::card1::render_rknpu_proc_status())),
+        NodePermission::from_bits_truncate(0o444),
+    )
+}
+
 fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     let mut root = DirMapping::new();
     // Test-only control plane for serializing LLVM coverage into guest memory.
@@ -2207,12 +2216,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
         }),
     );
     #[cfg(feature = "rknpu")]
-    root.add(
-        "rknpu",
-        SimpleFile::new_regular(fs.clone(), || {
-            Ok(crate::pseudofs::dev::card1::render_rknpu_proc_status())
-        }),
-    );
+    root.add("rknpu", rknpu_proc_file(fs.clone()));
     root.add(
         "uptime",
         SimpleFile::new_regular(fs.clone(), || {
@@ -2641,5 +2645,20 @@ mod tests {
     #[axtest::axtest]
     fn proc_mountinfo_lines_match_linux_layout() {
         assert!(super::proc_mountinfo_lines_match_linux_layout());
+    }
+}
+
+#[cfg(all(test, feature = "rknpu"))]
+mod card1_proc_tests {
+    use axfs_ng_vfs::NodeOps;
+    use super::*;
+
+    #[test]
+    fn card1_proc_node_advertises_read_only_permissions() {
+        SimpleFs::new_with("proc".into(), 0, |fs| {
+            let file = rknpu_proc_file(fs.clone());
+            assert_eq!(file.metadata().unwrap().mode.bits(), 0o444);
+            SimpleDir::new_maker(fs, Arc::new(DirMapping::new()))
+        });
     }
 }

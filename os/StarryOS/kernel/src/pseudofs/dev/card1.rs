@@ -248,7 +248,8 @@ pub(crate) fn format_rknpu_proc_status(
     )
 }
 
-/// Renders the live `/proc/rknpu` diagnostic view without acquiring any lock.
+/// IRQ counters are atomic. Runtime lookup briefly locks the device to
+/// clone its handle, then reads telemetry without the scheduler or GEM lock.
 pub(crate) fn render_rknpu_proc_status() -> alloc::string::String {
     format_rknpu_proc_status(
         rknpu::is_available(),
