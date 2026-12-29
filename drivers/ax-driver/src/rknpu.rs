@@ -578,6 +578,11 @@ impl Drop for CoreLease<'_> {
                 slot.in_use.store(false, Ordering::Release);
             }
         }
+        // A waiter can observe the sequence change before the explicit
+        // wake, and a new claimant need not sleep at all.
+        self.runtime
+            .telemetry
+            .record_release(self.acquired_mask, elapsed_ns);
         let buckets = sched_wake_buckets_for_mask(self.acquired_mask);
         let waker = {
             let mut sched = self.runtime.scheduler.lock();
@@ -585,9 +590,6 @@ impl Drop for CoreLease<'_> {
             self.runtime.bump_sched_seq(buckets);
             sched.waker.clone()
         };
-        self.runtime
-            .telemetry
-            .record_release(self.acquired_mask, elapsed_ns);
         if let Some(waker) = waker {
             waker.wake(buckets);
         }
