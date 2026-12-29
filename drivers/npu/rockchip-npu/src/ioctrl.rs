@@ -639,7 +639,14 @@ pub fn submit_with_waiter<G>(
                 state,
                 args,
                 tasks,
-                &mut gate,
+                &mut || {
+                    // A wake can race expiry. Retire a completed chunk,
+                    // but do not start more DMA after the deadline.
+                    if deadline.expired(clock()) {
+                        return Err(RknpuError::Timeout);
+                    }
+                    gate()
+                },
                 waiter,
             ) {
                 Ok(done) => progressed |= done,
@@ -1345,6 +1352,111 @@ mod tests {
         let int_status_0 = tasks[0].int_status;
         let int_status_1 = tasks[1].int_status;
         assert_eq!((int_status_0, int_status_1), (0x3, 0x3));
+    }
+
+    #[test]
+    fn irq_waiter_handles_reverse_and_spurious_wakes_with_a_polled_third_core() {
+        let data = RknpuData::new(crate::RknpuType::Rk3588);
+        let mut args = RknpuSubmit {
+            timeout: 10,
+            task_number: 3,
+            core_mask: 7,
+            ..Default::default()
+        };
+        let mut tasks = [RknpuTask::default(); 3];
+        for (idx, task) in tasks.iter_mut().enumerate() {
+            args.subcore_task[idx + 2] = RknpuSubcoreTask {
+                task_start: idx as u32,
+                task_number: 1,
+            };
+            task.regcfg_amount = 4;
+            task.regcmd_addr = 0x1000_0000 + idx as u64 * 0x1000;
+            task.int_mask = 3;
+        }
+        let mut p0 = MockMmioPage::new();
+        let mut p1 = MockMmioPage::new();
+        let mut p2 = MockMmioPage::new();
+        let mut c0 = p0.core();
+        let mut c1 = p1.core();
+        let mut c2 = p2.core();
+        let mut refs = [(0, &mut c0), (1, &mut c1), (2, &mut c2)];
+        let mut waiter = MockIrqWaiter {
+            enabled: [true, true, false],
+            latched: [0; RKNPU_MAX_CORES],
+            before_launch_calls: [0; RKNPU_MAX_CORES],
+            observed_masks: Vec::new(),
+            on_wait: |_, _, _, iters, latched| match iters {
+                1 => (), // Spurious wake.
+                2 => latched[1] = 1,
+                3 => p2.set_interrupt_status(2),
+                4 => latched[0] = 2,
+                _ => panic!("unexpected extra wait"),
+            },
+        };
+        submit_with_waiter(
+            &data,
+            7,
+            &mut refs,
+            &mut args,
+            &mut tasks,
+            &mut || 0,
+            &mut waiter,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(waiter.observed_masks, [7, 7, 5, 1]);
+        assert_eq!(tasks.map(|t| t.int_status), [3; 3]);
+        assert_eq!(
+            p2.interrupt_clear(),
+            crate::registers::consts::INT_CLEAR_ALL
+        );
+    }
+
+    #[test]
+    fn irq_waiter_does_not_launch_a_second_chunk_after_deadline() {
+        let mut data = RknpuData::new(crate::RknpuType::Rk3576);
+        data.max_submit_number = 1;
+        let mut page = MockMmioPage::new();
+        let mut core = page.core();
+        let mut args = RknpuSubmit {
+            timeout: 1,
+            task_number: 2,
+            core_mask: 1,
+            ..Default::default()
+        };
+        let mut tasks = [RknpuTask {
+            regcfg_amount: 4,
+            regcmd_addr: 0x1000_0000,
+            int_mask: 3,
+            ..Default::default()
+        }; 2];
+        let now = core::cell::Cell::new(0);
+        let mut launches = 0;
+        let mut waiter = MockIrqWaiter {
+            enabled: [true, false, false],
+            latched: [0; RKNPU_MAX_CORES],
+            before_launch_calls: [0; RKNPU_MAX_CORES],
+            observed_masks: Vec::new(),
+            on_wait: |_, deadline, _, _, latched| {
+                latched[0] = 1;
+                now.set(deadline.expires_at_ns());
+            },
+        };
+        let res = submit_with_waiter(
+            &data,
+            1,
+            &mut [(0, &mut core)],
+            &mut args,
+            &mut tasks,
+            &mut || now.get(),
+            &mut waiter,
+            || {
+                launches += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(RknpuError::Timeout));
+        assert_eq!(launches, 1);
     }
 
     #[test]
