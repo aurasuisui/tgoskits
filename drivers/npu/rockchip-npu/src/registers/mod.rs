@@ -27,6 +27,8 @@ use tock_registers::interfaces::{Readable, Writeable};
 
 use crate::{JobMode, RknpuError, Submit, SubmitRef, data::RknpuData, registers::int::IntRegs};
 
+/// `PC_INTERRUPT` DMA read/write error bits (bits 12..=13).
+pub(crate) const PC_INT_DMA_ERR_MASK: u32 = (1 << 12) | (1 << 13);
 const RKNPU_PC_DATA_EXTRA_AMOUNT: u32 = 4;
 
 #[derive(Clone)]
@@ -200,29 +202,35 @@ impl RknpuCore {
         rknpu_fuzz_status(int_status)
     }
 
-    /// Reads the raw masked interrupt status register and unconditionally
-    /// clears all interrupt bits (`INT_CLEAR_ALL`) framed by memory barriers.
-    ///
-    /// Unlike [`handle_interrupt`](Self::handle_interrupt), this preserves high
-    /// error bits (`DMA_RD_ERR`/`DMA_WR_ERR`) so pre-launch cleanup detects
-    /// stuck error interrupts instead of masking them to zero.
+    pub(crate) fn raw_dma_errors(&self) -> u32 {
+        self.pc().interrupt_raw_status.get() & PC_INT_DMA_ERR_MASK
+    }
+
+    // Only masked status attributes completion to this shared IRQ. Task
+    // masks can hide DMA faults, so sample those two raw bits before W1C.
+    fn pending_status(&self) -> u32 {
+        self.pc().interrupt_status.get() | self.raw_dma_errors()
+    }
+
+    /// Samples masked status and raw DMA errors, then clears all pending bits.
+    /// Call again to verify that a pre-launch clear took effect.
     pub fn clear_interrupts_raw(&self) -> u32 {
-        let int_status = self.pc().interrupt_status.get();
+        let int_status = self.pending_status();
         mb();
         self.pc().interrupt_clear.set(INT_CLEAR_ALL);
         mb();
         int_status
     }
 
-    /// Reads the masked interrupt status register and, if non-zero, clears all
+    /// Reads masked status and raw DMA errors and, if non-zero, clears all
     /// pending interrupt bits on this core.
     ///
-    /// Returns `None` when no interrupt bit is pending so shared-IRQ dispatchers
+    /// Returns `None` for raw-only completion bits so shared-IRQ dispatchers
     /// can report an unhandled interrupt. Performs only volatile MMIO accesses
     /// and barriers, making it safe for lock-free hard-IRQ context while the
     /// mapped aperture remains valid.
     pub fn ack_interrupt(&self) -> Option<u32> {
-        let int_status = self.pc().interrupt_status.get();
+        let int_status = self.pending_status();
         if int_status == 0 {
             return None;
         }

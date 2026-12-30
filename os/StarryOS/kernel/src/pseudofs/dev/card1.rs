@@ -174,7 +174,7 @@ static NPU_IRQ_NOTIFY: [IrqWaitCell; RKNPU_MAX_CORES] = [
     IrqWaitCell::new(),
     IrqWaitCell::new(),
 ];
-/// Latched raw `PC_INTERRUPT_STATUS` bits captured in hard-IRQ context before
+/// Masked completion and raw DMA error bits captured in hard-IRQ context before
 /// clearing hardware `PC_INTERRUPT_CLEAR`.
 static NPU_IRQ_STATUS: [AtomicU32; RKNPU_MAX_CORES] = [
     AtomicU32::new(0),
@@ -299,12 +299,12 @@ fn handle_rknpu_irq_event(
     )
 }
 
-fn rknpu_irq_handler(core_idx: usize) -> ax_runtime::hal::irq::IrqReturn {
+fn rknpu_irq_handler(core_idx: usize, owner: &rknpu::IrqOwner) -> ax_runtime::hal::irq::IrqReturn {
     let Some(active) = NPU_IRQ_ACKS.get(core_idx) else {
         return ax_runtime::hal::irq::IrqReturn::Unhandled;
     };
     active.fetch_add(1, Ordering::AcqRel);
-    let result = handle_rknpu_irq_event(core_idx, rknpu::ack_irq_from_isr(core_idx));
+    let result = handle_rknpu_irq_event(core_idx, owner.ack());
     active.fetch_sub(1, Ordering::Release);
     result
 }
@@ -323,8 +323,15 @@ fn register_rknpu_irqs() -> [Option<IrqRegistration>; RKNPU_MAX_CORES] {
                 continue;
             }
         };
+        let owner = match rknpu::claim_irq(core_idx) {
+            Ok(owner) => owner,
+            Err(err) => {
+                warn!("card1: cannot claim RKNPU core {core_idx} IRQ: {err:?}");
+                continue;
+            }
+        };
         let registration =
-            match request_shared_disabled(irq, move |_ctx| rknpu_irq_handler(core_idx)) {
+            match request_shared_disabled(irq, move |_ctx| rknpu_irq_handler(core_idx, &owner)) {
                 Ok(reg) => reg,
                 Err(err) => {
                     warn!("card1: failed to request RKNPU core {core_idx} IRQ {irq:?}: {err:?}");

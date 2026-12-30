@@ -25,8 +25,8 @@ pub use rockchip_npu::{
 };
 use rockchip_npu::{
     GemPool, GemSyncOp, Rknpu, RknpuConfig, RknpuData, RknpuError, RknpuType, core_mask_for_index,
-    normalize_core_mask_with_busy, registers::RknpuCore, run_action, submit_with_waiter,
-    supported_core_count,
+    ioctrl::submit_with_launch_tracking, normalize_core_mask_with_busy, registers::RknpuCore,
+    run_action, supported_core_count,
 };
 
 use crate::{BindingIrq, binding_irq_from_named_fdt_interrupt, mmio::iomap};
@@ -380,6 +380,7 @@ const RK3576_RESETS: [(&str, u64); 4] = [
 struct CoreSlot {
     core: UnsafeCell<RknpuCore>,
     in_use: AtomicBool,
+    irq_owned: AtomicBool,
 }
 
 // SAFETY: mutable access to `core` is strictly gated by `CoreSchedulerState::busy_mask`
@@ -622,6 +623,7 @@ impl RknpuRuntime {
             .map(|core| CoreSlot {
                 core: UnsafeCell::new(core),
                 in_use: AtomicBool::new(false),
+                irq_owned: AtomicBool::new(false),
             })
             .collect();
 
@@ -1098,6 +1100,22 @@ impl RknpuRuntime {
         result
     }
 
+    fn claim_irq(self: &Arc<Self>, core_idx: usize) -> Result<IrqOwner, Error> {
+        let slot = self.core_slots.get(core_idx).ok_or(Error::InvalidData)?;
+        // Serialize with lease acquisition. Once leased, a polling core
+        // cannot acquire an ISR halfway through a submission.
+        let sched = self.scheduler.lock();
+        if sched.busy_mask & core_mask_for_index(core_idx) != 0
+            || slot.irq_owned.swap(true, Ordering::AcqRel)
+        {
+            return Err(Error::Busy);
+        }
+        Ok(IrqOwner {
+            runtime: self.clone(),
+            core_idx,
+        })
+    }
+
     fn start_guard(&self) -> Result<ax_sync::RawSpinLockGuard<'_, CoreSchedulerState>, RknpuError> {
         let guard = self.scheduler.lock();
         self.ensure_operational()
@@ -1249,22 +1267,33 @@ impl RknpuRuntime {
             metrics,
         )?;
         let acquired_mask = lease.acquired_mask;
+        // Check the actual lease (including AUTO) before touching any MMIO.
+        // An ISR may clear completion before a polling waiter can see it.
+        if self.core_slots.iter().enumerate().any(|(idx, slot)| {
+            acquired_mask & core_mask_for_index(idx) != 0
+                && slot.irq_owned.load(Ordering::Acquire)
+                && !waiter.core_irq_enabled(idx)
+        }) {
+            return Err(Error::NotSupported);
+        }
         let mut core_refs = lease.cores_mut();
         let mut clock_fn = clock;
 
-        match submit_with_waiter(
+        let mut launched = false;
+        match submit_with_launch_tracking(
             &self.data,
             acquired_mask,
             &mut core_refs,
             args,
             tasks,
             &mut clock_fn,
-            (waiter, || self.start_guard()),
+            (waiter, || self.start_guard(), &mut launched),
         ) {
             Ok(()) => {
                 self.telemetry.record_completion(acquired_mask);
                 Ok(())
             }
+            Err(RknpuError::Timeout) if !launched => Err(Error::TimedOut),
             Err(RknpuError::DeviceNotReady) => Err(Error::Quarantined),
             Err(RknpuError::InvalidParameter) => Err(Error::InvalidData),
             Err(err) => {
@@ -1518,12 +1547,35 @@ pub fn binding_irqs() -> [Option<BindingIrq>; RKNPU_MAX_CORES] {
     runtime.binding_irqs.clone()
 }
 
-/// Acknowledges and clears pending completion interrupts for `core_idx` in
-/// lock-free hard-IRQ context.
-///
-/// Returns `Some(raw_status)` when hardware asserted `PC_INTERRUPT_STATUS`, or
-/// `None` when no interrupt bit is pending (shared-IRQ safe).
-pub fn ack_irq_from_isr(core_idx: usize) -> Option<u32> {
+/// Exclusive right to acknowledge a core from a registered interrupt handler.
+/// Move this token into the handler so registration failure and teardown
+/// release ownership only when the handler can no longer run.
+pub struct IrqOwner {
+    runtime: Arc<RknpuRuntime>,
+    core_idx: usize,
+}
+
+impl IrqOwner {
+    /// Captures masked status and raw DMA errors before clearing the IRQ.
+    pub fn ack(&self) -> Option<u32> {
+        ack_irq_from_isr(self.core_idx)
+    }
+}
+
+impl Drop for IrqOwner {
+    fn drop(&mut self) {
+        self.runtime.core_slots[self.core_idx]
+            .irq_owned
+            .store(false, Ordering::Release);
+    }
+}
+
+/// Reserve ACK ownership before registering the per-core shared handler.
+pub fn claim_irq(core_idx: usize) -> Result<IrqOwner, Error> {
+    get_runtime()?.claim_irq(core_idx)
+}
+
+fn ack_irq_from_isr(core_idx: usize) -> Option<u32> {
     let vaddr = ACK_CORE_VADDR.get(core_idx)?.load(Ordering::Acquire);
     let base = NonNull::new(vaddr as *mut u8)?;
     // SAFETY: `vaddr` is published once at probe from a permanently mapped core
@@ -1563,6 +1615,9 @@ pub fn buffer_retainer(handle: u32) -> Result<Arc<dyn Any + Send + Sync>, Error>
     with_gem(|gem| gem.buffer_retainer(handle).ok_or(Error::NotFound))
 }
 
+/// Polling submissions return [`Error::NotSupported`] before MMIO when
+/// any selected core has an IRQ owner. This also applies to the polling
+/// raw-I/O entry points. Use [`submit_rawio_blocking`] with the IRQ latch.
 pub fn submit(args: &mut RknpuSubmit, tasks: &mut [RknpuTask]) -> Result<(), Error> {
     let runtime = get_runtime()?;
     runtime.submit_with_clock(
@@ -4207,5 +4262,185 @@ mod tests {
             rt_partial.telemetry_snapshot().per_core_completed,
             [1, 1, 0]
         );
+    }
+
+    #[test]
+    fn rev_drain_expiry() {
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        fn now() -> u64 {
+            NOW.load(Ordering::Acquire)
+        }
+        struct Drain {
+            busy: bool,
+            stuck: bool,
+        }
+        impl CoreCompletionWaiter for Drain {
+            fn core_irq_enabled(&self, _: usize) -> bool {
+                true
+            }
+            fn irq_ack_in_flight(&self, i: usize) -> bool {
+                i == 1 && self.busy
+            }
+            fn wait_clear(&mut self, _: u64) {
+                NOW.store(1_000_000, Ordering::Release);
+                self.busy = self.stuck;
+            }
+            fn wait_for_cores(&mut self, _: u32, _: SubmitDeadline, _: u64, _: u64) {
+                panic!()
+            }
+        }
+        impl SubmitWaiter for Drain {
+            fn wait_scheduler(&mut self, _: usize, _: u64, _: u64, _: &dyn Fn() -> bool) {
+                panic!()
+            }
+        }
+        for stuck in [true, false] {
+            NOW.store(0, Ordering::Release);
+            let (rt, p) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+            let (mut a, mut t) = multi_core_submit(3, 1, 0);
+            let mut m = Admission::default();
+            let r = rt.submit_measured_with_waiter(
+                &mut a,
+                &mut t,
+                false,
+                now,
+                &mut Drain { busy: true, stuck },
+                &mut m,
+            );
+            assert_eq!(r, Err(Error::Quarantined));
+            assert!(m.fault && !m.queue_timeout);
+            assert_eq!(rt.telemetry_snapshot().timeout_recoveries, 1);
+            assert_eq!(
+                (p[0].interrupt_mask(), p[1].interrupt_mask()),
+                (3, 0),
+                "stuck={stuck}"
+            );
+        }
+    }
+
+    #[test]
+    fn rev_legacy_poll() {
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        fn now() -> u64 {
+            NOW.load(Ordering::Relaxed)
+        }
+        for irq in [false, true] {
+            NOW.store(0, Ordering::Relaxed);
+            let (rt, p) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+            let _owner = irq.then(|| rt.claim_irq(0).unwrap());
+            let core = unsafe { RknpuCore::new(p[0].base_ptr()) };
+            let (mut a, mut t) = single_core_submit(1, 1, 0);
+            let mut raw = None;
+            let mut m = Admission::default();
+            let result = rt.submit_measured(
+                &mut a,
+                &mut t,
+                false,
+                now,
+                &mut || {
+                    if raw.is_some() {
+                        NOW.store(1_000_000, Ordering::Relaxed);
+                        return;
+                    }
+                    p[0].set_interrupt_status(1);
+                    if irq {
+                        raw = core.ack_interrupt();
+                        assert_eq!(raw, Some(1));
+                        p[0].set_interrupt_status(0);
+                    }
+                },
+                &mut m,
+            );
+            if irq {
+                assert_eq!(
+                    result,
+                    Err(Error::NotSupported),
+                    "raw={raw:?}, fault={}",
+                    m.fault
+                );
+                assert_eq!(raw, None);
+                assert_eq!(p[0].interrupt_mask(), 0);
+                assert_eq!(p[0].0[0x24 / 4].load(Ordering::Acquire), 0);
+            } else {
+                assert_eq!(result, Ok(()));
+            }
+            assert!(!m.fault && !rt.telemetry_snapshot().quarantined);
+            assert_eq!(rt.telemetry_snapshot().timeout_recoveries, 0);
+        }
+    }
+
+    #[test]
+    fn rev_zero_budget() {
+        let (rt, pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let (mut args, mut tasks) = multi_core_submit(3, 0, 0);
+        let mut metrics = Admission::default();
+        let result = rt.submit_measured(
+            &mut args,
+            &mut tasks,
+            false,
+            || 0,
+            &mut || panic!(),
+            &mut metrics,
+        );
+        assert_eq!(
+            (result, pages[0].interrupt_mask(), pages[1].interrupt_mask()),
+            (Err(Error::TimedOut), 0, 0)
+        );
+        assert!(!metrics.queue_timeout && !metrics.fault);
+        assert_eq!(rt.telemetry_snapshot().timeout_recoveries, 0);
+        assert_eq!(rt.ensure_operational(), Ok(()));
+    }
+
+    #[test]
+    fn rev_prelaunch_timeout() {
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        let (rt, pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        pages[0].set_interrupt_status(1);
+        let (mut args, mut tasks) = single_core_submit(1, 1, 0);
+        let mut metrics = Admission::default();
+        let result = rt.submit_measured(
+            &mut args,
+            &mut tasks,
+            false,
+            || NOW.load(Ordering::Relaxed),
+            &mut || NOW.store(NANOS_PER_MILLISECOND, Ordering::Relaxed),
+            &mut metrics,
+        );
+        assert_eq!(result, Err(Error::TimedOut));
+        assert!(!metrics.queue_timeout && !metrics.fault);
+        assert_eq!(pages[0].interrupt_mask(), 0);
+        assert_eq!(rt.telemetry_snapshot().timeout_recoveries, 0);
+        assert_eq!(rt.ensure_operational(), Ok(()));
+    }
+
+    #[test]
+    fn rev_irq_owner_excludes_polling_only_on_selected_cores() {
+        let (rt, pages) = build_mock_runtime(RknpuType::Rk3576, Vec::new());
+        let mut owner = Some(rt.claim_irq(1).unwrap());
+        assert!(matches!(rt.claim_irq(1), Err(Error::Busy)));
+        let (mut args, mut tasks) = multi_core_submit(3, 1, 0);
+        assert_eq!(
+            rt.submit_with_clock(&mut args, &mut tasks, false, || 0, &mut || panic!()),
+            Err(Error::NotSupported)
+        );
+        assert!(
+            pages
+                .iter()
+                .all(|p| p.interrupt_mask() == 0 && p.0[0x24 / 4].load(Ordering::Acquire) == 0)
+        );
+        for idx in [0, 1] {
+            let (mut args, mut tasks) = single_core_submit(1 << idx, 1, 0);
+            assert_eq!(
+                rt.submit_with_clock(&mut args, &mut tasks, false, || 0, &mut || {
+                    // Registration cannot race a polling lease in progress.
+                    assert!(matches!(rt.claim_irq(idx), Err(Error::Busy)));
+                    pages[idx].set_interrupt_status(1);
+                }),
+                Ok(())
+            );
+            if idx == 0 {
+                drop(owner.take());
+            }
+        }
     }
 }
