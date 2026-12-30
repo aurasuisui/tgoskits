@@ -257,6 +257,7 @@ impl ListenTable {
             let handle = syn_queue[idx].handle;
             if is_closed_without_data(sockets, handle) {
                 syn_queue.swap_remove_front(idx);
+                crate::tcp::forget_peer_fin(handle);
                 sockets.remove(handle);
                 continue;
             }

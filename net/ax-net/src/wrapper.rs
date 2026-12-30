@@ -134,7 +134,9 @@ impl<'a> SocketSetWrapper<'a> {
     /// Removes a socket and all wrapper-maintained side-table state.
     pub fn remove(&self, handle: SocketHandle) {
         self.udp_unbind(handle);
-        self.inner.lock().remove(handle);
+        let mut set = self.inner.lock();
+        crate::tcp::forget_peer_fin(handle);
+        set.remove(handle);
         debug!("socket {}: destroyed", handle);
     }
 }

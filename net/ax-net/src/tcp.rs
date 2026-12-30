@@ -37,7 +37,7 @@ use ax_lazyinit::LazyLock;
 use ax_sync::RawSpinLock;
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use smoltcp::{
     iface::SocketHandle,
     socket::tcp as smol,
@@ -344,29 +344,61 @@ impl TcpSocket {
         events
     }
 
-    // A received RST clears the tuple without setting smoltcp's FIN marker.
-    // Leave queued data readable before reporting the pending error to recv.
+    // A received RST clears the tuple. Track peer-FIN entry under SOCKET_SET
+    // so CloseWait -> RST latches EPIPE (preserving EOF on recv) while abrupt
+    // resets without a peer FIN latch ECONNRESET. Leave queued data readable
+    // before reporting ECONNRESET to recv.
     fn observe_reset(&self, socket: &mut smol::Socket) {
+        if peer_fin_state(socket.state()) {
+            PEER_FIN_HANDLES.lock().insert(self.handle);
+            return;
+        }
         if socket.state() == smol::State::Closed
             && self.state.get() == State::Connected
             && socket.remote_endpoint().is_none()
             && !self.reset_seen.load(Ordering::Relaxed)
-            && (!self.write_shutdown.load(Ordering::Relaxed)
-                || FIN_WAIT_READERS.lock().contains(&self.handle))
-            && !matches!(socket.peek(0), Err(smol::RecvError::Finished))
         {
+            let peer_fin = PEER_FIN_HANDLES.lock().contains(&self.handle)
+                || matches!(socket.peek(0), Err(smol::RecvError::Finished));
+            if self.write_shutdown.load(Ordering::Relaxed) && peer_fin {
+                return;
+            }
+            let err = if peer_fin {
+                syscalls::Errno::EPIPE.into_raw()
+            } else {
+                syscalls::Errno::ECONNRESET.into_raw()
+            };
             self.reset_seen.store(true, Ordering::Relaxed);
-            self.pending_error
-                .store(syscalls::Errno::ECONNRESET.into_raw(), Ordering::Release);
+            self.pending_error.store(err, Ordering::Release);
         }
     }
 
-    fn take_reset(&self, socket: &mut smol::Socket) -> NetResult {
+    fn take_recv_reset(&self, socket: &mut smol::Socket) -> NetResult {
         self.observe_reset(socket);
         if self.reset_seen.load(Ordering::Relaxed)
-            && self.pending_error.swap(0, Ordering::AcqRel) != 0
+            && self
+                .pending_error
+                .compare_exchange(
+                    syscalls::Errno::ECONNRESET.into_raw(),
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
         {
             return Err(NetError::ConnectionReset);
+        }
+        Ok(())
+    }
+
+    fn take_send_reset(&self, socket: &mut smol::Socket) -> NetResult {
+        self.observe_reset(socket);
+        if self.reset_seen.load(Ordering::Relaxed) {
+            let err = self.pending_error.swap(0, Ordering::AcqRel);
+            if err == syscalls::Errno::ECONNRESET.into_raw() {
+                return Err(NetError::ConnectionReset);
+            }
+            return Err(NetError::BrokenPipe);
         }
         Ok(())
     }
@@ -672,10 +704,8 @@ impl SocketOps for TcpSocket {
         }
         request_poll();
         let result = self.with_smol_socket(|socket| {
-            self.take_reset(socket)?;
-            if self.reset_seen.load(Ordering::Relaxed) {
-                Err(NetError::BrokenPipe)
-            } else if !socket.is_active() {
+            self.take_send_reset(socket)?;
+            if !socket.is_active() {
                 Err(NetError::NotConnected)
             } else if !socket.can_send() {
                 Err(NetError::WouldBlock)
@@ -746,7 +776,7 @@ impl SocketOps for TcpSocket {
                     Ok(total)
                 }
             } else if !socket.may_recv() {
-                self.take_reset(socket)?;
+                self.take_recv_reset(socket)?;
                 Ok(0)
             } else {
                 Err(NetError::WouldBlock)
@@ -837,10 +867,16 @@ impl SocketOps for TcpSocket {
                     if how.has_write() {
                         self.with_smol_socket(|socket| {
                             debug!("TCP socket {}: shutting down write side", self.handle);
-                            if socket.state() == smol::State::Established {
-                                FIN_WAIT_READERS.lock().push(self.handle);
-                                self.write_shutdown.store(true, Ordering::Relaxed);
-                            } else if socket.state() == smol::State::CloseWait {
+                            let state = socket.state();
+                            if peer_fin_state(state) {
+                                PEER_FIN_HANDLES.lock().insert(self.handle);
+                            }
+                            if matches!(
+                                state,
+                                smol::State::SynReceived
+                                    | smol::State::Established
+                                    | smol::State::CloseWait
+                            ) {
                                 self.write_shutdown.store(true, Ordering::Relaxed);
                             }
                             socket.close();
@@ -1022,19 +1058,37 @@ impl TcpSocket {
     }
 }
 
-// smoltcp clears its FIN marker when TIME-WAIT expires. Track only
-// SHUT_WR readers still waiting for the peer's FIN so a late read can
-// distinguish that expiry from an actual reset in FIN-WAIT-1/2.
-// All access nests inside SOCKET_SET. Drop unlinks before handle reuse.
-static FIN_WAIT_READERS: ax_sync::Mutex<Vec<SocketHandle>> = ax_sync::Mutex::new(Vec::new());
+// Track TCP handles that have entered a peer-FIN state under SOCKET_SET so
+// later CloseWait -> RST (EPIPE + EOF) and TIME-WAIT / LAST-ACK expiry
+// (graceful EOF) remain distinguishable from abrupt resets (ECONNRESET) even
+// while unread bytes remain in rx_buffer or after smoltcp's reset() clears
+// rx_fin_received. Every SocketSet removal clears the handle before reuse.
+static PEER_FIN_HANDLES: LazyLock<ax_sync::Mutex<HashSet<SocketHandle>>> =
+    LazyLock::new(|| ax_sync::Mutex::new(HashSet::new()));
+
+fn peer_fin_state(state: smol::State) -> bool {
+    matches!(
+        state,
+        smol::State::CloseWait
+            | smol::State::Closing
+            | smol::State::LastAck
+            | smol::State::TimeWait
+    )
+}
+
+pub(crate) fn forget_peer_fin(handle: SocketHandle) {
+    PEER_FIN_HANDLES.lock().remove(&handle);
+}
 
 pub(crate) fn observe_peer_fins(sockets: &smoltcp::iface::SocketSet<'_>) {
-    FIN_WAIT_READERS.lock().retain(|&handle| {
-        !matches!(
-            sockets.get::<smol::Socket>(handle).state(),
-            smol::State::TimeWait | smol::State::Closing
-        )
-    });
+    let mut peer_fins = PEER_FIN_HANDLES.lock();
+    for (handle, socket) in sockets.iter() {
+        if let smoltcp::socket::Socket::Tcp(tcp) = socket
+            && peer_fin_state(tcp.state())
+        {
+            peer_fins.insert(handle);
+        }
+    }
 }
 
 fn fin_pending(state: smol::State) -> bool {
@@ -1054,9 +1108,7 @@ impl Drop for TcpSocket {
         let abort = self.linger_seconds() == Some(0);
         let should_orphan = self.with_smol_socket(|socket| {
             use smol::State::*;
-            if self.write_shutdown.load(Ordering::Relaxed) {
-                FIN_WAIT_READERS.lock().retain(|h| *h != self.handle);
-            }
+            forget_peer_fin(self.handle);
             match socket.state() {
                 Closed | Listen | SynSent => false,
                 TimeWait => true,
@@ -1331,6 +1383,7 @@ mod tests {
         let mut sockets = SOCKET_SET.inner.lock();
         for _ in 0..32 {
             let ingress = interface.poll_ingress_single(now, device, &mut sockets);
+            observe_peer_fins(&sockets);
             let egress = interface.poll_egress(now, device, &mut sockets);
             observe_peer_fins(&sockets);
             if ingress == PollIngressSingleResult::None && egress == PollResult::None {
@@ -1752,5 +1805,255 @@ mod tests {
 
             assert_eq!(socket.state.get(), State::Connected);
         }
+    }
+    #[test]
+    fn linger_peer_fin_then_reset_preserves_eof_and_epipe() {
+        let _guard = LOOPBACK.lock().unwrap();
+        let epipe = syscalls::Errno::EPIPE.into_raw();
+        for unread in [false, true] {
+            for mode in 0..5 {
+                let ([reader, peer], mut iface, mut wire, now) = connected_pair();
+                if unread {
+                    peer.with_smol_socket(|s| s.send_slice(b"Z").unwrap());
+                }
+                peer.shutdown(Shutdown::Write).unwrap();
+                poll_tcp_pair(&mut iface, &mut wire, now);
+                assert_eq!(
+                    reader.with_smol_socket(|s| s.state()),
+                    smol::State::CloseWait
+                );
+                set_linger(&peer, Some(0));
+                let peer_handle = peer.handle;
+                drop(peer);
+                poll_tcp_pair(&mut iface, &mut wire, now);
+                reap(peer_handle, now, false);
+                assert_eq!(reader.with_smol_socket(|s| s.state()), smol::State::Closed);
+
+                let recv_one = || {
+                    let mut buf = [0u8; 4];
+                    let res = reader.try_recv(&mut buf[..], &mut RecvOptions::default());
+                    (res, buf[0])
+                };
+                let send_one = || reader.try_send(&b"x"[..], &mut SendOptions::default());
+
+                match mode {
+                    0 => {
+                        // poll_then_read: poll must report ERR|HUP and never pollute read2
+                        let ev = reader.poll();
+                        assert!(ev.contains(
+                            IoEvents::IN | IoEvents::OUT | IoEvents::ERR | IoEvents::HUP
+                        ));
+                        if unread {
+                            assert_eq!(recv_one(), (Ok(1), b'Z'));
+                        } else {
+                            assert_eq!(recv_one().0, Ok(0));
+                        }
+                        assert_eq!(recv_one().0, Ok(0));
+                        assert_eq!(send_one(), Err(NetError::BrokenPipe));
+                        assert_eq!(error(&reader), 0);
+                    }
+                    1 => {
+                        // direct_read
+                        if unread {
+                            assert_eq!(recv_one(), (Ok(1), b'Z'));
+                        } else {
+                            assert_eq!(recv_one().0, Ok(0));
+                        }
+                        assert_eq!(recv_one().0, Ok(0));
+                        assert_eq!(send_one(), Err(NetError::BrokenPipe));
+                        assert_eq!(error(&reader), 0);
+                    }
+                    2 => {
+                        // direct_write
+                        assert_eq!(send_one(), Err(NetError::BrokenPipe));
+                        if unread {
+                            assert_eq!(recv_one(), (Ok(1), b'Z'));
+                        } else {
+                            assert_eq!(recv_one().0, Ok(0));
+                        }
+                        assert_eq!(recv_one().0, Ok(0));
+                        assert_eq!(send_one(), Err(NetError::BrokenPipe));
+                        assert_eq!(error(&reader), 0);
+                    }
+                    3 => {
+                        // direct_so_error
+                        assert_eq!(error(&reader), epipe);
+                        let ev = reader.poll();
+                        assert!(!ev.contains(IoEvents::ERR));
+                        assert!(ev.contains(IoEvents::HUP));
+                        if unread {
+                            assert_eq!(recv_one(), (Ok(1), b'Z'));
+                        } else {
+                            assert_eq!(recv_one().0, Ok(0));
+                        }
+                        assert_eq!(recv_one().0, Ok(0));
+                        assert_eq!(send_one(), Err(NetError::BrokenPipe));
+                        assert_eq!(error(&reader), 0);
+                    }
+                    4 => {
+                        // read_then_so_error: EOF read must not consume latched EPIPE
+                        if unread {
+                            assert_eq!(recv_one(), (Ok(1), b'Z'));
+                        } else {
+                            assert_eq!(recv_one().0, Ok(0));
+                        }
+                        assert_eq!(recv_one().0, Ok(0));
+                        assert_eq!(error(&reader), epipe);
+                        assert_eq!(send_one(), Err(NetError::BrokenPipe));
+                        assert_eq!(error(&reader), 0);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // Back-to-back FIN and RST queued in the same loopback ingress batch
+        // with 1 unread byte still preserves CloseWait -> RST (EOF + EPIPE).
+        let ([reader, peer], mut iface, mut wire, now) = connected_pair();
+        peer.with_smol_socket(|s| s.send_slice(b"Z").unwrap());
+        peer.shutdown(Shutdown::Write).unwrap();
+        {
+            let mut sockets = SOCKET_SET.inner.lock();
+            iface.poll_egress(now, &mut wire, &mut sockets);
+        }
+        set_linger(&peer, Some(0));
+        let peer_handle = peer.handle;
+        drop(peer);
+        {
+            let mut sockets = SOCKET_SET.inner.lock();
+            iface.poll_egress(now, &mut wire, &mut sockets);
+        }
+        poll_tcp_pair(&mut iface, &mut wire, now);
+        reap(peer_handle, now, false);
+        assert_eq!(reader.with_smol_socket(|s| s.state()), smol::State::Closed);
+        let ev = reader.poll();
+        assert!(ev.contains(IoEvents::IN | IoEvents::OUT | IoEvents::ERR | IoEvents::HUP));
+        let mut buf = [0u8; 4];
+        assert_eq!(
+            reader.try_recv(&mut buf[..], &mut RecvOptions::default()),
+            Ok(1)
+        );
+        assert_eq!(buf[0], b'Z');
+        assert_eq!(
+            reader.try_recv(&mut buf[..], &mut RecvOptions::default()),
+            Ok(0)
+        );
+        assert_eq!(
+            reader.try_send(&b"x"[..], &mut SendOptions::default()),
+            Err(NetError::BrokenPipe)
+        );
+        assert_eq!(error(&reader), 0);
+    }
+
+    #[test]
+    fn linger_nofin_reset_matrix_preserves_econnreset() {
+        let _guard = LOOPBACK.lock().unwrap();
+        for unread in [false, true] {
+            for poll_first in [false, true] {
+                let ([reader, peer], mut iface, mut wire, now) = connected_pair();
+                if unread {
+                    peer.with_smol_socket(|s| s.send_slice(b"Z").unwrap());
+                    poll_tcp_pair(&mut iface, &mut wire, now);
+                }
+                set_linger(&peer, Some(0));
+                let peer_handle = peer.handle;
+                drop(peer);
+                poll_tcp_pair(&mut iface, &mut wire, now);
+                reap(peer_handle, now, false);
+
+                if poll_first {
+                    let ev = reader.poll();
+                    assert!(ev.contains(IoEvents::ERR | IoEvents::HUP));
+                }
+                let mut buf = [0u8; 4];
+                if unread {
+                    assert_eq!(
+                        reader.try_recv(&mut buf[..], &mut RecvOptions::default()),
+                        Ok(1)
+                    );
+                    assert_eq!(buf[0], b'Z');
+                }
+                assert_eq!(
+                    reader.try_recv(&mut buf[..], &mut RecvOptions::default()),
+                    Err(NetError::ConnectionReset)
+                );
+                assert_eq!(
+                    reader.try_recv(&mut buf[..], &mut RecvOptions::default()),
+                    Ok(0)
+                );
+                assert_eq!(
+                    reader.try_send(&b"x"[..], &mut SendOptions::default()),
+                    Err(NetError::BrokenPipe)
+                );
+                assert_eq!(error(&reader), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn linger_shutdown_graceful_and_reset_and_handle_reuse() {
+        let _guard = LOOPBACK.lock().unwrap();
+        // 1) Peer FIN -> CloseWait -> local SHUT_WR -> LastAck -> peer normal close -> Closed:
+        //    must stay graceful EOF with SO_ERROR == 0 and no POLLERR.
+        let ([reader, peer], mut iface, mut wire, now) = connected_pair();
+        peer.shutdown(Shutdown::Write).unwrap();
+        poll_tcp_pair(&mut iface, &mut wire, now);
+        assert_eq!(
+            reader.with_smol_socket(|s| s.state()),
+            smol::State::CloseWait
+        );
+        reader.shutdown(Shutdown::Write).unwrap();
+        let peer_handle = peer.handle;
+        drop(peer);
+        poll_tcp_pair(&mut iface, &mut wire, now);
+        reap(peer_handle, Instant::from_secs(60), false);
+        assert_eq!(reader.with_smol_socket(|s| s.state()), smol::State::Closed);
+        assert!(!reader.poll().contains(IoEvents::ERR));
+        assert_eq!(
+            reader.try_recv(&mut [0; 1][..], &mut RecvOptions::default()),
+            Ok(0)
+        );
+        assert_eq!(error(&reader), 0);
+        let reused_handle = reader.handle;
+        drop(reader);
+        assert!(!PEER_FIN_HANDLES.lock().contains(&reused_handle));
+
+        // 2) Local SHUT_WR -> FinWait2 -> peer RST without FIN:
+        //    must report ECONNRESET once then EOF.
+        let ([reader, peer], mut iface, mut wire, now) = connected_pair();
+        reader.shutdown(Shutdown::Write).unwrap();
+        poll_tcp_pair(&mut iface, &mut wire, now);
+        assert_eq!(
+            reader.with_smol_socket(|s| s.state()),
+            smol::State::FinWait2
+        );
+        set_linger(&peer, Some(0));
+        let peer_handle = peer.handle;
+        drop(peer);
+        poll_tcp_pair(&mut iface, &mut wire, now);
+        reap(peer_handle, now, false);
+        assert!(reader.poll().contains(IoEvents::ERR | IoEvents::HUP));
+        assert_eq!(
+            reader.try_recv(&mut [0; 1][..], &mut RecvOptions::default()),
+            Err(NetError::ConnectionReset)
+        );
+        assert_eq!(
+            reader.try_recv(&mut [0; 1][..], &mut RecvOptions::default()),
+            Ok(0)
+        );
+        assert_eq!(error(&reader), 0);
+        drop(reader);
+
+        // 3) Reused handle after a peer-FIN socket must not inherit stale peer-FIN state.
+        let ([reader, peer], mut iface, mut wire, now) = connected_pair();
+        set_linger(&peer, Some(0));
+        let peer_handle = peer.handle;
+        drop(peer);
+        poll_tcp_pair(&mut iface, &mut wire, now);
+        reap(peer_handle, now, false);
+        assert_eq!(
+            reader.try_recv(&mut [0; 1][..], &mut RecvOptions::default()),
+            Err(NetError::ConnectionReset)
+        );
     }
 }

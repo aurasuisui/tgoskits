@@ -66,7 +66,7 @@ use core::{
 use ax_hal::time::{NANOS_PER_MICROS, monotonic_time_nanos, wall_time_nanos};
 use ax_sync::RawSpinRwLock;
 use smoltcp::{
-    iface::{Interface, PollResult, SocketSet},
+    iface::{Interface, PollIngressSingleResult, PollResult, SocketSet},
     phy::ChecksumCapabilities,
     time::{Duration as SmolDuration, Instant},
     wire::{
@@ -1076,8 +1076,29 @@ impl Service {
         dhcp_server_replies.clear();
         self.dhcp_events = dhcp_events;
         self.dhcp_server_replies = dhcp_server_replies;
-        let socket_state_changed =
-            self.iface.poll(timestamp, &mut self.router, sockets) == PollResult::SocketStateChanged;
+        self.iface.poll_maintenance(timestamp);
+        let mut socket_state_changed = false;
+        loop {
+            match self
+                .iface
+                .poll_ingress_single(timestamp, &mut self.router, sockets)
+            {
+                PollIngressSingleResult::None => break,
+                PollIngressSingleResult::PacketProcessed => {}
+                PollIngressSingleResult::SocketStateChanged => {
+                    socket_state_changed = true;
+                    crate::tcp::observe_peer_fins(sockets);
+                }
+            }
+        }
+        loop {
+            match self.iface.poll_egress(timestamp, &mut self.router, sockets) {
+                PollResult::None => break,
+                PollResult::SocketStateChanged => {
+                    socket_state_changed = true;
+                }
+            }
+        }
         crate::tcp::observe_peer_fins(sockets);
         let dhcp_poll_next = self.poll_dhcp(timestamp);
 

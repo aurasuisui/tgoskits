@@ -214,6 +214,7 @@ pub(crate) fn reap_orphans(timestamp: Instant, sockets: &mut SocketSet<'_>) {
     };
 
     for (handle, reason) in removed {
+        crate::tcp::forget_peer_fin(handle);
         sockets.remove(handle);
         match reason {
             ReapReason::Closed => debug!("Reaped closed orphan socket {}", handle),
